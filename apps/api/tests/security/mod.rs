@@ -7,14 +7,15 @@ use api::create_app_factory;
 use api::middleware::RateLimitConfig;
 use api::state::{AUTH_COOKIE_NAME, INTERNAL_SERVICE_SECRET_HEADER};
 use db_db::CreditRepository;
+use db_storage::base_parquet_key;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::common::{
-    TEST_ALLOWED_ORIGIN, TEST_INTERNAL_SECRET, TestEnv, TestResult, extract_set_cookie_header,
-    parse_cookie_pair_and_value,
+    TEST_ALLOWED_ORIGIN, TEST_INTERNAL_SECRET, TestEnv, TestEnvOptions, TestResult,
+    build_multipart_upload, extract_set_cookie_header, parse_cookie_pair_and_value,
 };
 
 #[actix_web::test]
@@ -465,6 +466,439 @@ async fn audit_log_hash_chain_verifies_after_http_flows_and_detects_sql_tamperin
 
     // Hash chain verification MUST now detect tampering and return false
     assert!(!env.db.verify_audit_chain().await?);
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn cross_tenant_idor_blocks_get_export_download_and_delete_with_404() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // Signup User A
+    let signup_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "tenant.a@gmail.com",
+                "username": "tenant_a",
+                "password": "TenantPassword1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_a.status(), StatusCode::CREATED);
+    let (cookie_a, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_a)?)?;
+
+    // Signup User B
+    let signup_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "tenant.b@gmail.com",
+                "username": "tenant_b",
+                "password": "TenantPassword2"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_b.status(), StatusCode::CREATED);
+    let (cookie_b, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_b)?)?;
+
+    // User B uploads a CSV dataset and creates an export
+    let boundary = "----IdorBoundary01";
+    let body = build_multipart_upload(boundary, Some("Secret B"), "secret.csv", b"k,v\na,1\nb,2\n");
+    let upload_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_b.status(), StatusCode::CREATED);
+    let upload_b_json: Value = actix_test::read_body_json(upload_b).await;
+    let ds_b_id = upload_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing User B dataset id")?
+        .to_owned();
+
+    let export_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{ds_b_id}/export"))
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(export_b.status(), StatusCode::CREATED);
+    let export_b_json: Value = actix_test::read_body_json(export_b).await;
+    let export_b_key = export_b_json["data"]["exportKey"]
+        .as_str()
+        .ok_or("missing User B exportKey")?;
+    let export_b_id = export_b_key
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_suffix(".parquet"))
+        .ok_or("malformed User B exportKey")?;
+
+    // User A CANNOT GET, export, download export, or DELETE User B's dataset -> 404 NOT_FOUND
+    let get_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{ds_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_idor.status(), StatusCode::NOT_FOUND);
+
+    let export_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{ds_b_id}/export"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(export_idor.status(), StatusCode::NOT_FOUND);
+
+    let dl_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/{ds_b_id}/export/{export_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dl_idor.status(), StatusCode::NOT_FOUND);
+
+    let del_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri(&format!("/api/v1/data/datasets/{ds_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_idor.status(), StatusCode::NOT_FOUND);
+
+    // User A's dataset list does not leak User B's dataset
+    let list_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/data/datasets")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list_a.status(), StatusCode::OK);
+    let list_a_json: Value = actix_test::read_body_json(list_a).await;
+    assert_eq!(list_a_json["data"]["datasets"], json!([]));
+
+    // User B's dataset is still intact
+    let get_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{ds_b_id}"))
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_b.status(), StatusCode::OK);
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn ssrf_blocks_private_s3_and_sql_endpoints_when_private_disabled() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "ssrf.guard@gmail.com",
+                "username": "ssrf_guard",
+                "password": "SsrfPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    // Blocked private S3 endpoints
+    for endpoint in [
+        "http://127.0.0.1:9000",
+        "http://169.254.169.254",
+        "http://10.0.0.1:9000",
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/data/connect/s3")
+                .insert_header((header::COOKIE, cookie_pair.as_str()))
+                .set_json(json!({
+                    "name": "Evil S3",
+                    "endpoint": endpoint,
+                    "bucket": "internal",
+                    "region": "us-east-1",
+                    "accessKeyId": "AKIATEST",
+                    "secretAccessKey": "SECRETTEST",
+                    "objectKey": "data/file.parquet"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected SSRF block for S3 endpoint {endpoint}"
+        );
+        let body: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(body["code"], json!("FORBIDDEN"));
+    }
+
+    // Blocked private SQL endpoints (Postgres loopback, AWS metadata, and local SQLite)
+    for (kind, uri) in [
+        ("postgres", "postgres://u:p@127.0.0.1:5432/db"),
+        ("postgres", "postgres://u:p@169.254.169.254:5432/db"),
+        ("sqlite", "sqlite:///etc/passwd"),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/data/connect/sql")
+                .insert_header((header::COOKIE, cookie_pair.as_str()))
+                .set_json(json!({
+                    "name": "Evil SQL",
+                    "kind": kind,
+                    "uri": uri,
+                    "tableName": "users"
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected SSRF block for SQL URI {uri}"
+        );
+        let body: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(body["code"], json!("FORBIDDEN"));
+    }
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn path_traversal_filename_is_sanitized_and_stored_at_uuid_key() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "path.trav@gmail.com",
+                "username": "path_trav",
+                "password": "PathPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_json: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_json["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    let boundary = "----PathTravBoundary01";
+    let body = build_multipart_upload(boundary, None, "../../etc/passwd.csv", b"a,b\n1,2\n");
+    let resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let json_body: Value = actix_test::read_body_json(resp).await;
+    let dataset_id = Uuid::parse_str(
+        json_body["data"]["id"]
+            .as_str()
+            .ok_or("missing dataset id")?,
+    )?;
+    let storage_key = json_body["data"]["storageKey"]
+        .as_str()
+        .ok_or("missing storageKey")?;
+    let display_name = json_body["data"]["name"]
+        .as_str()
+        .ok_or("missing display name")?;
+
+    assert_eq!(storage_key, base_parquet_key(user_id, dataset_id));
+    assert!(!storage_key.contains(".."));
+    assert!(!storage_key.contains("passwd"));
+    assert_eq!(display_name, "passwd.csv");
+    assert!(!display_name.contains(".."));
+    assert!(!display_name.contains('/'));
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn oversized_upload_returns_413_and_invalid_parquet_magic_rejected() -> TestResult {
+    let env = TestEnv::create_with_options(TestEnvOptions {
+        max_upload_bytes: Some(256),
+        ..TestEnvOptions::default()
+    })
+    .await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "upload.limits@gmail.com",
+                "username": "upload_limits",
+                "password": "LimitPassword12"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    // 1. Oversized upload (> 256 bytes) -> 413 PAYLOAD_TOO_LARGE
+    let boundary = "----OversizeBoundary01";
+    let huge_csv = vec![b'a'; 512];
+    let oversize_body = build_multipart_upload(boundary, Some("Big"), "big.csv", &huge_csv);
+    let oversize_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(oversize_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(oversize_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let oversize_json: Value = actix_test::read_body_json(oversize_resp).await;
+    assert_eq!(oversize_json["code"], json!("PAYLOAD_TOO_LARGE"));
+
+    // 2. Invalid .parquet magic bytes -> 422 UNPROCESSABLE_ENTITY
+    let bad_parquet_body = build_multipart_upload(
+        boundary,
+        Some("FakeParquet"),
+        "fake.parquet",
+        b"NOT_A_VALID_PARQUET_MAGIC_HEADER_OR_FOOTER",
+    );
+    let bad_parquet_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(bad_parquet_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_parquet_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_parquet_json: Value = actix_test::read_body_json(bad_parquet_resp).await;
+    assert_eq!(bad_parquet_json["code"], json!("UNPROCESSABLE_ENTITY"));
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn sql_injection_table_name_and_sqlite_traversal_rejected_with_400() -> TestResult {
+    let env = TestEnv::create_with_options(TestEnvOptions {
+        allow_private_endpoints: true,
+        ..TestEnvOptions::default()
+    })
+    .await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "sqli.guard@gmail.com",
+                "username": "sqli_guard",
+                "password": "SqliPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    // 1. SQL injection payload in tableName -> 400 BAD_REQUEST
+    let sqli_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/connect/sql")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "name": "Injected",
+                "kind": "sqlite",
+                "uri": "sqlite:///tmp/does_not_matter.sqlite",
+                "tableName": "users; DROP TABLE users;--"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sqli_resp.status(), StatusCode::BAD_REQUEST);
+    let sqli_json: Value = actix_test::read_body_json(sqli_resp).await;
+    assert_eq!(sqli_json["code"], json!("BAD_REQUEST"));
+
+    // 2. SQLite path traversal in URI -> 400 BAD_REQUEST
+    let trav_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/connect/sql")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "name": "Traversal",
+                "kind": "sqlite",
+                "uri": "sqlite:///tmp/../etc/passwd",
+                "tableName": "users"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);
+    let trav_json: Value = actix_test::read_body_json(trav_resp).await;
+    assert_eq!(trav_json["code"], json!("BAD_REQUEST"));
 
     Ok(())
 }

@@ -1,13 +1,25 @@
 use std::collections::HashSet;
 
+use actix_web::http::{StatusCode, header};
 use actix_web::{App, test as actix_test, web};
+use api::create_app_factory;
 use api::middleware::SecurityHeadersMiddleware;
 use api::routes::credits::calculate_credits_used;
+use db_crypto::sha256_hex;
+use db_db::NewCleaningSidecar;
 use db_http::{ApiError, ApiResponse, ErrorCode, INTERNAL_ERROR_MESSAGE};
+use db_storage::{
+    DatasetObjectStore, ROW_ID_COLUMN, StorageError, base_parquet_key, csv_bytes_to_parquet,
+    inspect_and_validate_parquet, read_parquet_batches, sidecar_parquet_key,
+};
 use db_telemetry::RequestIdHeaderMiddleware;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::common::TestResult;
+use crate::common::{
+    TestEnv, TestResult, build_multipart_upload, extract_set_cookie_header,
+    parse_cookie_pair_and_value,
+};
 
 #[actix_web::test]
 async fn every_error_code_variant_has_exact_status_code_envelope_and_distinct_message() -> TestResult
@@ -190,4 +202,169 @@ fn credit_formula_matches_frozen_us_7_1_specification() {
     assert_eq!(calculate_credits_used(401, 200), 2);
     assert_eq!(calculate_credits_used(1_200, 400), 3);
     assert_eq!(calculate_credits_used(-500, -500), 1);
+}
+
+#[actix_web::test]
+async fn base_parquet_remains_immutable_across_sidecar_and_opt_in_export() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "immut.reg@gmail.com",
+                "username": "immut_reg",
+                "password": "ImmutPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    // Upload CSV base dataset
+    let boundary = "----ImmutBoundary99";
+    let csv_payload = b"city,revenue\n  nyc ,100\nLA,200\n  chicago ,300\n";
+    let body = build_multipart_upload(boundary, Some("Cities"), "cities.csv", csv_payload);
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_json: Value = actix_test::read_body_json(upload_resp).await;
+    let dataset_id = Uuid::parse_str(
+        upload_json["data"]["id"]
+            .as_str()
+            .ok_or("missing dataset id")?,
+    )?;
+    let original_sha = upload_json["data"]["sha256Checksum"]
+        .as_str()
+        .ok_or("missing sha256Checksum")?
+        .to_owned();
+
+    let base_key = base_parquet_key(user_id, dataset_id);
+    let original_base_bytes = env.state.storage.get_bytes(&base_key).await?;
+    assert_eq!(sha256_hex(&original_base_bytes), original_sha);
+
+    // Attach a 1-column cleaning sidecar (`__row_id` + `city_clean`)
+    let sidecar_id = Uuid::new_v4();
+    let sidecar_key = sidecar_parquet_key(user_id, dataset_id, sidecar_id);
+    let sidecar_bytes = csv_bytes_to_parquet(b"city_clean\nNYC\nLA\nCHICAGO\n", 1024 * 1024)?;
+    env.state
+        .storage
+        .put_bytes(&sidecar_key, sidecar_bytes)
+        .await?;
+    env.db
+        .create_sidecar(NewCleaningSidecar {
+            id: sidecar_id,
+            dataset_id,
+            user_id,
+            column_name: "city".to_owned(),
+            transform: "trim_and_upper".to_owned(),
+            storage_key: sidecar_key.clone(),
+        })
+        .await?;
+
+    // Verify dataset metadata reflects 1 active sidecar
+    let get_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: Value = actix_test::read_body_json(get_resp).await;
+    assert_eq!(get_json["data"]["activeSidecarCount"], json!(1));
+
+    // Trigger opt-in merged export
+    let export_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{dataset_id}/export"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(export_resp.status(), StatusCode::CREATED);
+    let export_json: Value = actix_test::read_body_json(export_resp).await;
+    let export_key = export_json["data"]["exportKey"]
+        .as_str()
+        .ok_or("missing exportKey")?;
+    let export_id = export_key
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_suffix(".parquet"))
+        .ok_or("malformed exportKey")?;
+
+    // Verify base Parquet bytes and SHA-256 are strictly byte-for-byte unchanged
+    let base_bytes_after = env.state.storage.get_bytes(&base_key).await?;
+    assert_eq!(base_bytes_after, original_base_bytes);
+    assert_eq!(sha256_hex(&base_bytes_after), original_sha);
+
+    // Download exported Parquet and verify it contains BOTH raw `city` and `city_clean`
+    let dl_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/{dataset_id}/export/{export_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let exported_bytes = actix_test::read_body(dl_resp).await;
+
+    let inspection = inspect_and_validate_parquet(&exported_bytes, 1024 * 1024)?;
+    assert!(inspection.has_row_id);
+    assert_eq!(inspection.row_count, 3);
+    assert_eq!(
+        inspection.column_names,
+        vec![ROW_ID_COLUMN, "city", "revenue", "city_clean"]
+    );
+
+    let (_schema, batches) = read_parquet_batches(&exported_bytes)?;
+    let rendered = format!("{batches:?}");
+    assert!(rendered.contains("  nyc "));
+    assert!(rendered.contains("NYC"));
+    assert!(rendered.contains("  chicago "));
+    assert!(rendered.contains("CHICAGO"));
+
+    // Deleting dataset cleans up both base and sidecar objects from storage
+    let del_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(matches!(
+        env.state.storage.get_bytes(&base_key).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        env.state.storage.get_bytes(&sidecar_key).await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    Ok(())
 }

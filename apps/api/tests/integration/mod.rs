@@ -1,15 +1,23 @@
+use std::path::PathBuf;
+
 use actix_web::http::{StatusCode, header};
 use actix_web::test as actix_test;
 use api::create_app_factory;
 use api::state::{AUTH_COOKIE_NAME, INTERNAL_SERVICE_SECRET_HEADER};
+use db_crypto::{EncryptedPayload, build_connection_aad, sha256_hex};
 use db_db::AuditAction;
+use db_storage::{
+    DatasetObjectStore, ROW_ID_COLUMN, StorageError, base_parquet_key, inspect_and_validate_parquet,
+};
 use db_telemetry::REQUEST_ID_HEADER;
 use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
 
 use crate::common::{
-    TEST_INTERNAL_SECRET, TestEnv, TestResult, extract_set_cookie_header,
-    parse_cookie_pair_and_value,
+    TEST_INTERNAL_SECRET, TestEnv, TestEnvOptions, TestResult, build_multipart_upload,
+    extract_set_cookie_header, parse_cookie_pair_and_value,
 };
 
 #[actix_web::test]
@@ -395,6 +403,397 @@ async fn full_credit_lifecycle_reserve_settle_refund_and_402_exhaustion() -> Tes
             .iter()
             .any(|entry| entry.action == AuditAction::CreditSettle)
     );
+
+    Ok(())
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[actix_web::test]
+async fn data_upload_list_get_export_download_and_delete_lifecycle() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "data.lifecycle@gmail.com",
+                "username": "data_lifecycle",
+                "password": "DataPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    // 1. Upload CSV -> 201 Created
+    let boundary = "----DatabuddyTestBoundary01";
+    let csv_payload =
+        b"city,revenue,active\n  nyc ,100.5,true\nLA,200.0,false\n  chicago ,300.25,true\n";
+    let multipart_body =
+        build_multipart_upload(boundary, Some("Sales Q1"), "sales.csv", csv_payload);
+
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(multipart_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_body: Value = actix_test::read_body_json(upload_resp).await;
+    let ds = &upload_body["data"];
+    let dataset_id = Uuid::parse_str(ds["id"].as_str().ok_or("missing dataset id")?)?;
+    assert_eq!(ds["userId"], json!(user_id));
+    assert_eq!(ds["name"], json!("Sales Q1"));
+    assert_eq!(ds["sourceType"], json!("upload_csv"));
+    assert_eq!(ds["hasRowId"], json!(true));
+    assert_eq!(ds["activeSidecarCount"], json!(0));
+    assert_eq!(
+        ds["storageKey"],
+        json!(base_parquet_key(user_id, dataset_id))
+    );
+
+    // Verify 0 AI credits were spent on upload
+    let bal_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/credits/balance")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bal_resp.status(), StatusCode::OK);
+    let bal_body: Value = actix_test::read_body_json(bal_resp).await;
+    assert_eq!(bal_body["data"]["creditsBalance"], json!(100));
+
+    // 2. List datasets -> contains uploaded dataset
+    let list_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/data/datasets")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body: Value = actix_test::read_body_json(list_resp).await;
+    let listed = list_body["data"]["datasets"]
+        .as_array()
+        .ok_or("missing datasets array")?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], json!(dataset_id));
+
+    // 3. Get dataset by ID
+    let get_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_body: Value = actix_test::read_body_json(get_resp).await;
+    assert_eq!(get_body["data"]["id"], json!(dataset_id));
+    assert_eq!(get_body["data"]["hasRowId"], json!(true));
+
+    // 4. Export merged Parquet -> 201 Created + download bytes
+    let export_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{dataset_id}/export"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(export_resp.status(), StatusCode::CREATED);
+    let export_body: Value = actix_test::read_body_json(export_resp).await;
+    let export_key = export_body["data"]["exportKey"]
+        .as_str()
+        .ok_or("missing exportKey")?;
+    let export_sha = export_body["data"]["sha256Checksum"]
+        .as_str()
+        .ok_or("missing sha256Checksum")?;
+    let export_id_str = export_key
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.strip_suffix(".parquet"))
+        .ok_or("malformed exportKey")?;
+    let _export_uuid = Uuid::parse_str(export_id_str)?;
+
+    let download_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/{dataset_id}/export/{export_id_str}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(download_resp.status(), StatusCode::OK);
+    assert_eq!(
+        download_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .ok_or("missing content-type")?
+            .to_str()?,
+        "application/octet-stream"
+    );
+    let disposition = download_resp
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .ok_or("missing content-disposition")?
+        .to_str()?;
+    assert!(disposition.starts_with("attachment;"));
+
+    let exported_bytes = actix_test::read_body(download_resp).await;
+    assert_eq!(sha256_hex(&exported_bytes), export_sha);
+    let inspection = inspect_and_validate_parquet(&exported_bytes, 1024 * 1024)?;
+    assert!(inspection.has_row_id);
+    assert_eq!(inspection.row_count, 3);
+    assert_eq!(
+        inspection.column_names,
+        vec![ROW_ID_COLUMN, "city", "revenue", "active"]
+    );
+
+    // 5. Delete dataset -> 200 OK, subsequent GET -> 404, object removed from storage, DATA_DELETE audited
+    let delete_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(delete_resp.status(), StatusCode::OK);
+    let delete_body: Value = actix_test::read_body_json(delete_resp).await;
+    assert_eq!(delete_body["data"]["deleted"], json!(true));
+    assert_eq!(delete_body["data"]["datasetId"], json!(dataset_id));
+
+    let get_after_delete = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_after_delete.status(), StatusCode::NOT_FOUND);
+
+    let storage_res = env
+        .state
+        .storage
+        .get_bytes(&base_parquet_key(user_id, dataset_id))
+        .await;
+    assert!(matches!(storage_res, Err(StorageError::NotFound(_))));
+
+    let audits = env.db.list_audit_logs_for_user(user_id, 20).await?;
+    assert!(audits.iter().any(|e| e.action == AuditAction::DataUpload));
+    assert!(audits.iter().any(|e| e.action == AuditAction::DataExport));
+    assert!(audits.iter().any(|e| e.action == AuditAction::DataDelete));
+    assert!(env.db.verify_audit_chain().await?);
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn data_connect_sql_sqlite_snapshot_encrypts_credentials_and_hides_uri() -> TestResult {
+    // Prepare a standalone source SQLite DB with sample rows
+    let source_db_path =
+        std::env::temp_dir().join(format!("databuddy-source-sql-{}.sqlite", Uuid::new_v4()));
+    let _guard = TempFileGuard(source_db_path.clone());
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&source_db_path)
+        .create_if_missing(true);
+    let mut src_conn = SqliteConnection::connect_with(&opts).await?;
+    sqlx::query(
+        "CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            customer TEXT NOT NULL,
+            amount REAL,
+            notes TEXT
+        )",
+    )
+    .execute(&mut src_conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO orders (id, customer, amount, notes) VALUES
+         (1, 'Alice, Inc.', 42.5, 'priority \"rush\"'),
+         (2, 'Bob', 100.0, NULL),
+         (3, 'Carol', 19.75, 'standard')",
+    )
+    .execute(&mut src_conn)
+    .await?;
+    src_conn.close().await?;
+
+    let env = TestEnv::create_with_options(TestEnvOptions {
+        allow_private_endpoints: true,
+        ..TestEnvOptions::default()
+    })
+    .await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "sql.snap@gmail.com",
+                "username": "sql_snap",
+                "password": "SqlPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    let source_uri = format!("sqlite://{}", source_db_path.display());
+    let connect_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/connect/sql")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "name": "Orders Snapshot",
+                "kind": "sqlite",
+                "uri": source_uri,
+                "tableName": "orders"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(connect_resp.status(), StatusCode::CREATED);
+    let raw_body = actix_test::read_body(connect_resp).await;
+    let raw_text = std::str::from_utf8(&raw_body)?;
+    assert!(!raw_text.contains(&source_uri));
+    assert!(!raw_text.contains(&source_db_path.display().to_string()));
+
+    let connect_body: Value = serde_json::from_slice(&raw_body)?;
+    let connection_id = Uuid::parse_str(
+        connect_body["data"]["connection"]["id"]
+            .as_str()
+            .ok_or("missing connection id")?,
+    )?;
+    let dataset_id = Uuid::parse_str(
+        connect_body["data"]["dataset"]["id"]
+            .as_str()
+            .ok_or("missing dataset id")?,
+    )?;
+    assert_eq!(connect_body["data"]["connection"]["kind"], json!("sqlite"));
+    assert_eq!(
+        connect_body["data"]["dataset"]["sourceType"],
+        json!("external_sql")
+    );
+    assert_eq!(connect_body["data"]["dataset"]["hasRowId"], json!(true));
+
+    // Verify stored snapshot Parquet has __row_id and all 3 rows
+    let storage_key = base_parquet_key(user_id, dataset_id);
+    let parquet_bytes = env.state.storage.get_bytes(&storage_key).await?;
+    let inspection = inspect_and_validate_parquet(&parquet_bytes, 1024 * 1024)?;
+    assert!(inspection.has_row_id);
+    assert_eq!(inspection.row_count, 3);
+    assert_eq!(
+        inspection.column_names,
+        vec![ROW_ID_COLUMN, "id", "customer", "amount", "notes"]
+    );
+
+    // Verify credentials are encrypted at rest in data_connections with AAD bound to (user_id, connection_id)
+    let stored_conn = env.db.get_connection(user_id, connection_id).await?;
+    assert!(
+        !stored_conn
+            .encrypted_credentials
+            .windows(source_uri.len())
+            .any(|w| w == source_uri.as_bytes())
+    );
+    let nonce: [u8; 12] = stored_conn
+        .encrypted_nonce
+        .try_into()
+        .map_err(|_| "invalid stored nonce length")?;
+    let decrypted = env.state.cipher.decrypt_zeroizing(
+        &EncryptedPayload {
+            nonce,
+            ciphertext: stored_conn.encrypted_credentials,
+        },
+        &build_connection_aad(user_id, connection_id),
+    )?;
+    let decrypted_json: Value = serde_json::from_slice(&decrypted)?;
+    assert_eq!(decrypted_json["uri"], json!(source_uri));
+    assert_eq!(decrypted_json["table_name"], json!("orders"));
+
+    // Verify GET /api/v1/data/connections returns summary with ZERO secrets
+    let conns_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/data/connections")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(conns_resp.status(), StatusCode::OK);
+    let conns_raw = actix_test::read_body(conns_resp).await;
+    let conns_text = std::str::from_utf8(&conns_raw)?;
+    assert!(!conns_text.contains(&source_uri));
+    assert!(!conns_text.contains("encrypted"));
+    let conns_json: Value = serde_json::from_slice(&conns_raw)?;
+    let conns_arr = conns_json["data"]["connections"]
+        .as_array()
+        .ok_or("missing connections array")?;
+    assert_eq!(conns_arr.len(), 1);
+    assert_eq!(conns_arr[0]["id"], json!(connection_id));
+
+    // Verify missing table name returns 404 NOT_FOUND
+    let missing_tbl_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/connect/sql")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "name": "Missing Table",
+                "kind": "sqlite",
+                "uri": source_uri,
+                "tableName": "nonexistent_table"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(missing_tbl_resp.status(), StatusCode::NOT_FOUND);
+
+    // Verify DATA_CONNECT audit log was appended without leaking URI
+    let audits = env.db.list_audit_logs_for_user(user_id, 10).await?;
+    let connect_audit = audits
+        .iter()
+        .find(|e| e.action == AuditAction::DataConnect)
+        .ok_or("missing DATA_CONNECT audit entry")?;
+    assert!(!connect_audit.metadata_json.contains(&source_uri));
 
     Ok(())
 }

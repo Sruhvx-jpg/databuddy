@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod credits;
+pub mod data;
 pub mod health;
 
 use actix_web::web;
@@ -10,6 +11,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         web::scope("/api/v1")
             .configure(health::configure)
             .configure(auth::configure)
-            .configure(credits::configure),
+            .configure(credits::configure)
+            .configure(data::configure),
     );
 }

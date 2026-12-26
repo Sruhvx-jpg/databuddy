@@ -5,6 +5,7 @@ use db_crypto::{
     Aes256GcmCipher, Argon2PasswordHasher, CryptoError, JwtService, PasswordHasher, SsrfValidator,
 };
 use db_db::Database;
+use db_storage::ObjectStoreBackend;
 
 use crate::middleware::RateLimiter;
 
@@ -19,6 +20,7 @@ pub const INTERNAL_SERVICE_SECRET_HEADER: &str = "x-internal-service-secret";
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Database,
+    pub storage: Arc<ObjectStoreBackend>,
     pub hasher: Arc<Argon2PasswordHasher>,
     pub jwt: Arc<JwtService>,
     pub cipher: Arc<Aes256GcmCipher>,
@@ -29,19 +31,25 @@ pub struct AppState {
 
 impl AppState {
     /// Builds production `AppState` using default Argon2id parameters and default rate limits.
-    pub fn from_config(config: AppConfig, db: Database) -> Result<Self, CryptoError> {
+    pub fn from_config(
+        config: AppConfig,
+        db: Database,
+        storage: ObjectStoreBackend,
+    ) -> Result<Self, CryptoError> {
         Self::new(
             config,
             db,
+            storage,
             Argon2PasswordHasher::new(),
             RateLimiter::default(),
         )
     }
 
-    /// Builds `AppState` with explicit password hasher and rate limiter (useful for fast deterministic tests).
+    /// Builds `AppState` with explicit storage backend, password hasher, and rate limiter (useful for fast deterministic tests).
     pub fn new(
         config: AppConfig,
         db: Database,
+        storage: ObjectStoreBackend,
         hasher: Argon2PasswordHasher,
         rate_limiter: RateLimiter,
     ) -> Result<Self, CryptoError> {
@@ -53,6 +61,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             db,
+            storage: Arc::new(storage),
             hasher: Arc::new(hasher),
             jwt: Arc::new(jwt),
             cipher: Arc::new(cipher),
