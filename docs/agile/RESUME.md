@@ -4,7 +4,7 @@ Single-writer checkpoint owned strictly by the Tech Lead / Sprint Orchestrator.
 
 - **Repo Root**: `/home/dron/Documents/programming/databuddy`
 - **Current Sprint**: Sprint 0 — COMPLETE (awaiting user `continue` for Sprint 1)
-- **Last Verified Commit**: pending-sprint-0-commit
+- **Last Verified Commit**: `d06c584`
 - **Figma Design System**: `https://www.figma.com/design/I0pumVKkJMeOJ5Oh7OkWsE` (`fileKey: I0pumVKkJMeOJ5Oh7OkWsE`)
 
 ## Completed & Green
