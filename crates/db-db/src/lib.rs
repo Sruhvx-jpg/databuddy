@@ -203,7 +203,6 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use sqlx::Row;
@@ -211,27 +210,18 @@ mod tests {
     use super::*;
 
     struct TempSqliteDb {
-        path: PathBuf,
+        _dir: tempfile::TempDir,
         db: Database,
     }
 
     impl TempSqliteDb {
         async fn create() -> Result<Self, DbError> {
-            let filename = format!("databuddy-db-test-{}.sqlite", Uuid::new_v4());
-            let path = std::env::temp_dir().join(filename);
+            let dir = tempfile::tempdir()
+                .map_err(|e| DbError::Internal(format!("tempdir error: {e}")))?;
+            let path = dir.path().join("databuddy-db-test.sqlite");
             let url = format!("sqlite://{}", path.display());
             let db = Database::connect(&url).await?;
-            Ok(Self { path, db })
-        }
-    }
-
-    impl Drop for TempSqliteDb {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-            let wal = PathBuf::from(format!("{}-wal", self.path.display()));
-            let shm = PathBuf::from(format!("{}-shm", self.path.display()));
-            let _ = std::fs::remove_file(wal);
-            let _ = std::fs::remove_file(shm);
+            Ok(Self { _dir: dir, db })
         }
     }
 

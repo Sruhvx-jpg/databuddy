@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use actix_web::http::{StatusCode, header};
 use actix_web::test as actix_test;
 use api::create_app_factory;
@@ -407,14 +405,6 @@ async fn full_credit_lifecycle_reserve_settle_refund_and_402_exhaustion() -> Tes
     Ok(())
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[actix_web::test]
 async fn data_upload_list_get_export_download_and_delete_lifecycle() -> TestResult {
     let env = TestEnv::create().await?;
@@ -620,9 +610,8 @@ async fn data_upload_list_get_export_download_and_delete_lifecycle() -> TestResu
 #[actix_web::test]
 async fn data_connect_sql_sqlite_snapshot_encrypts_credentials_and_hides_uri() -> TestResult {
     // Prepare a standalone source SQLite DB with sample rows
-    let source_db_path =
-        std::env::temp_dir().join(format!("databuddy-source-sql-{}.sqlite", Uuid::new_v4()));
-    let _guard = TempFileGuard(source_db_path.clone());
+    let source_dir = tempfile::tempdir()?;
+    let source_db_path = source_dir.path().join("databuddy-source-sql.sqlite");
 
     let opts = SqliteConnectOptions::new()
         .filename(&source_db_path)

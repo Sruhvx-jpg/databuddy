@@ -47,8 +47,7 @@ export interface CreateLoggerOptions {
 }
 
 export type IncomingHeaders =
-  | Headers
-  | Readonly<Record<string, string | readonly string[] | undefined>>;
+  Headers | Readonly<Record<string, string | readonly string[] | undefined>>;
 
 const VALID_REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 

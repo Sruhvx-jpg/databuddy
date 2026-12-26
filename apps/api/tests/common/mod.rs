@@ -12,7 +12,6 @@ use db_config::AppConfig;
 use db_crypto::Argon2PasswordHasher;
 use db_db::Database;
 use db_storage::ObjectStoreBackend;
-use uuid::Uuid;
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -45,6 +44,7 @@ impl Default for TestEnvOptions {
 
 /// Isolated temporary SQLite WAL database + in-memory storage + `AppState` cleaned up on drop.
 pub struct TestEnv {
+    _dir: tempfile::TempDir,
     pub db_path: PathBuf,
     pub db: Database,
     pub state: web::Data<AppState>,
@@ -71,8 +71,8 @@ impl TestEnv {
     pub async fn create_with_options(
         options: TestEnvOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let filename = format!("databuddy-api-test-{}.sqlite", Uuid::new_v4());
-        let db_path = std::env::temp_dir().join(filename);
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("databuddy-api-test.sqlite");
         let db_url = format!("sqlite://{}", db_path.display());
 
         let mut env_vars = HashMap::new();
@@ -117,17 +117,12 @@ impl TestEnv {
             rate_limiter,
         )?);
 
-        Ok(Self { db_path, db, state })
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.db_path);
-        let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
-        let shm = PathBuf::from(format!("{}-shm", self.db_path.display()));
-        let _ = std::fs::remove_file(wal);
-        let _ = std::fs::remove_file(shm);
+        Ok(Self {
+            _dir: dir,
+            db_path,
+            db,
+            state,
+        })
     }
 }
 

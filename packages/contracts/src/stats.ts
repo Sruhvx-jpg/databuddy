@@ -1,9 +1,5 @@
 export type ColumnTypeCategory =
-  | "numeric"
-  | "string"
-  | "boolean"
-  | "temporal"
-  | "other";
+  "numeric" | "string" | "boolean" | "temporal" | "other";
 
 export interface SchemaField {
   readonly name: string;

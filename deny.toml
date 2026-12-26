@@ -26,11 +26,13 @@ allow = [
   "MPL-2.0",
   "CDLA-Permissive-2.0",
   "OpenSSL",
+  "bzip2-1.0.6",
 ]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = []
 
 [sources]

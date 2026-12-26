@@ -61,7 +61,6 @@ pub struct McpToolDescriptor {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use db_crypto::JwtService;
@@ -69,14 +68,13 @@ mod tests {
     use db_stats::DataFusionStatsEngine;
     use db_storage::ObjectStoreBackend;
     use serde_json::{Value, json};
-    use uuid::Uuid;
 
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     struct TempMcpEnv {
-        db_path: PathBuf,
+        _dir: tempfile::TempDir,
         db: Database,
         jwt: Arc<JwtService>,
         server: McpServer,
@@ -84,8 +82,8 @@ mod tests {
 
     impl TempMcpEnv {
         async fn create() -> Result<Self, Box<dyn std::error::Error>> {
-            let db_path =
-                std::env::temp_dir().join(format!("databuddy-mcp-unit-{}.sqlite", Uuid::new_v4()));
+            let dir = tempfile::tempdir()?;
+            let db_path = dir.path().join("databuddy-mcp-unit.sqlite");
             let url = format!("sqlite://{}", db_path.display());
             let db = Database::connect(&url).await?;
             let storage = Arc::new(ObjectStoreBackend::in_memory());
@@ -99,19 +97,11 @@ mod tests {
             ));
             let server = McpServer::new(db.clone(), storage, stats, Arc::clone(&jwt), provider);
             Ok(Self {
-                db_path,
+                _dir: dir,
                 db,
                 jwt,
                 server,
             })
-        }
-    }
-
-    impl Drop for TempMcpEnv {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.db_path);
-            let _ = std::fs::remove_file(format!("{}-wal", self.db_path.display()));
-            let _ = std::fs::remove_file(format!("{}-shm", self.db_path.display()));
         }
     }
 

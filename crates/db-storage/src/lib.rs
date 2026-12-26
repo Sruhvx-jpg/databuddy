@@ -363,12 +363,10 @@ mod tests {
         let _ = mem.object_store();
         run_immutability_regression(&mem).await?;
 
-        let temp_dir = std::env::temp_dir().join(format!("databuddy-storage-{}", Uuid::new_v4()));
-        let local = ObjectStoreBackend::local(&temp_dir)?;
+        let temp_dir = tempfile::tempdir()?;
+        let local = ObjectStoreBackend::local(temp_dir.path())?;
         assert_eq!(local.base_url().as_str(), "local://databuddy/");
-        let result = run_immutability_regression(&local).await;
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        result
+        run_immutability_regression(&local).await
     }
 
     #[test]

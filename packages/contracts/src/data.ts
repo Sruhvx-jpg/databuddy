@@ -1,8 +1,5 @@
 export type DatasetSourceType =
-  | "upload_csv"
-  | "upload_parquet"
-  | "external_s3"
-  | "external_sql";
+  "upload_csv" | "upload_parquet" | "external_s3" | "external_sql";
 
 export type ConnectionKind = "s3" | "postgres" | "mysql" | "sqlite";
 

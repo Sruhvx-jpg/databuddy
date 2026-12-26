@@ -35,8 +35,7 @@ export interface SidebarNavProps extends HTMLAttributes<HTMLElement> {
   readonly onLogout: () => void;
   readonly logoutLoading?: boolean | undefined;
   readonly renderLink?:
-    | ((props: SidebarNavLinkRenderProps) => ReactNode)
-    | undefined;
+    ((props: SidebarNavLinkRenderProps) => ReactNode) | undefined;
 }
 
 export const SIDEBAR_NAV_ITEMS: readonly SidebarNavItem[] = [
