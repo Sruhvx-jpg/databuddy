@@ -1,0 +1,54 @@
+name: Rust Security
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: cargo-audit, cargo-deny & forbid(unsafe_code)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Run cargo audit
+        run: cargo audit
+
+      - name: Run cargo deny
+        run: cargo deny check
+
+      - name: Verify #![forbid(unsafe_code)] across workspace
+        run: |
+          set -euo pipefail
+          grep -qE '^unsafe_code\s*=\s*"forbid"' Cargo.toml || {
+            echo "ERROR: Cargo.toml missing workspace unsafe_code = \"forbid\""
+            exit 1
+          }
+          for entry in crates/*/src/lib.rs apps/api/src/main.rs; do
+            if [ ! -f "$entry" ]; then
+              echo "ERROR: Missing expected crate root $entry"
+              exit 1
+            fi
+            if ! grep -q '#!\[forbid(unsafe_code)\]' "$entry"; then
+              echo "ERROR: $entry missing #![forbid(unsafe_code)]"
+              exit 1
+            fi
+          done
+          if grep -rnE '\bunsafe\s*(\{|fn\b|impl\b|trait\b)' crates/ apps/api/src/; then
+            echo "ERROR: Unsafe Rust construct detected in workspace"
+            exit 1
+          fi
+          echo "Verified: #![forbid(unsafe_code)] enforced across all crates and apps/api."

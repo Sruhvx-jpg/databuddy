@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  rust-lint:
+    name: Rust Lint
+    uses: ./.github/workflows/_rust-lint.yml
+
+  rust-test-coverage:
+    name: Rust Test & Coverage
+    uses: ./.github/workflows/_rust-test-coverage.yml
+    with:
+      # Sprint 0-2 bootstrap threshold is 0%; raise to 80% in Sprint 3-5.
+      min_coverage: 0
+
+  rust-security:
+    name: Rust Security
+    uses: ./.github/workflows/_rust-security.yml
+
+  ts-lint-test:
+    name: TypeScript Lint & Test
+    uses: ./.github/workflows/_ts-lint-test.yml
+
+  ts-security:
+    name: TypeScript Security
+    uses: ./.github/workflows/_ts-security.yml
+
+  repo-security:
+    name: Repository Security
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: ./.github/workflows/_repo-security.yml
+
+  e2e:
+    name: E2E (Mock Agent)
+    uses: ./.github/workflows/_e2e.yml

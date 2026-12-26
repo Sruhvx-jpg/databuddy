@@ -1,0 +1,19 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+db-config = { path = "../../crates/db-config" }
+db-crypto = { path = "../../crates/db-crypto" }
+db-db = { path = "../../crates/db-db" }
+db-http = { path = "../../crates/db-http" }
+db-mcp = { path = "../../crates/db-mcp" }
+db-stats = { path = "../../crates/db-stats" }
+db-storage = { path = "../../crates/db-storage" }
+db-telemetry = { path = "../../crates/db-telemetry" }

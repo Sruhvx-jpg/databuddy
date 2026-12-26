@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+set -eu
+
+pnpm exec lint-staged
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --no-banner
+else
+  echo "WARN: gitleaks not installed locally; CI enforces secret scanning"
+fi

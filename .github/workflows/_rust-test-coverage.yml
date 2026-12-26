@@ -1,0 +1,57 @@
+name: Rust Test & Coverage
+
+on:
+  workflow_call:
+    inputs:
+      min_coverage:
+        description: Minimum line coverage percentage (0 for Sprint 0-2 bootstrap; raise to 80 in Sprint 3-5)
+        required: false
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+jobs:
+  test-coverage:
+    name: cargo test & llvm-cov
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Generate LCOV coverage report
+        env:
+          MIN_COVERAGE: ${{ inputs.min_coverage }}
+        run: |
+          # Sprint 0-2 bootstrap uses min_coverage=0; Sprint 3-5 raises to 80.
+          if [ "${MIN_COVERAGE}" -gt 0 ]; then
+            cargo llvm-cov --workspace --lcov --output-path lcov.info --fail-under-lines "${MIN_COVERAGE}"
+          else
+            cargo llvm-cov --workspace --lcov --output-path lcov.info
+          fi
+
+      - name: Upload LCOV coverage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage-lcov
+          path: lcov.info
+          if-no-files-found: error

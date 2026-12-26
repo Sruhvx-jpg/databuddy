@@ -1,0 +1,98 @@
+name: TypeScript Security
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: Supply-chain, audit, package & bundle checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify .npmrc supply-chain hardening
+        run: |
+          set -euo pipefail
+          grep -qx 'ignore-scripts=true' .npmrc || {
+            echo "ERROR: .npmrc must explicitly enforce ignore-scripts=true"
+            exit 1
+          }
+          echo "Verified: .npmrc enforces ignore-scripts=true"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies (frozen, scripts disabled)
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Audit pnpm-lock.yaml integrity and allowed hosts
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const lock = fs.readFileSync("pnpm-lock.yaml", "utf8");
+            if (/\bhttp:\/\//i.test(lock)) {
+              console.error("ERROR: Insecure http:// URL found in pnpm-lock.yaml");
+              process.exit(1);
+            }
+            const tarballs = [...lock.matchAll(/tarball:\s*(\S+)/g)].map((m) => m[1]);
+            for (const url of tarballs) {
+              const parsed = new URL(url);
+              if (parsed.protocol !== "https:" || parsed.hostname !== "registry.npmjs.org") {
+                console.error("ERROR: Disallowed tarball host in pnpm-lock.yaml:", url);
+                process.exit(1);
+              }
+            }
+            const integrities = [...lock.matchAll(/integrity:\s*(\S+)/g)].map((m) => m[1]);
+            if (integrities.length === 0) {
+              console.error("ERROR: No integrity hashes found in pnpm-lock.yaml");
+              process.exit(1);
+            }
+            for (const hash of integrities) {
+              if (!hash.startsWith("sha512-")) {
+                console.error("ERROR: Non-sha512 integrity hash in pnpm-lock.yaml:", hash);
+                process.exit(1);
+              }
+            }
+            console.log(`Verified pnpm-lock.yaml: ${integrities.length} sha512 integrity hashes, HTTPS npm registry only.`);
+          '
+          if [ -f package-lock.json ]; then
+            pnpm exec lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity
+          fi
+
+      - name: Audit npm dependencies
+        run: pnpm audit --audit-level=moderate
+
+      - name: Build packages before publint & attw
+        run: pnpm build
+
+      - name: Validate package exports with publint & attw
+        run: |
+          set -euo pipefail
+          for pkg_dir in packages/*; do
+            if [ -f "${pkg_dir}/package.json" ]; then
+              echo "Checking ${pkg_dir}..."
+              pnpm exec publint "${pkg_dir}"
+              pnpm exec attw --pack "${pkg_dir}" --profile esm-only
+            fi
+          done
+
+      - name: Guarded Next.js production bundle check
+        run: |
+          set -euo pipefail
+          if [ -f apps/web/package.json ]; then
+            pnpm --dir apps/web build
+          else
+            echo "::notice::Skipping Next.js production bundle check until apps/web/package.json exists."
+          fi

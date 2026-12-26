@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+pnpm typecheck
+cargo clippy --workspace --all-targets -- -D warnings

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.next/
+out/
+target/
+coverage/
+playwright-report/
+test-results/
+pnpm-lock.yaml
+Cargo.lock
+*.tsbuildinfo
+.husky/_/
