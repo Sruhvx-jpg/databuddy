@@ -9,6 +9,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+actix-cors = "0.7.2"
+actix-web = { version = "4.25.0", default-features = false, features = ["macros", "compress-gzip"] }
+cookie = "0.18"
 db-config = { path = "../../crates/db-config" }
 db-crypto = { path = "../../crates/db-crypto" }
 db-db = { path = "../../crates/db-db" }
@@ -17,3 +20,11 @@ db-mcp = { path = "../../crates/db-mcp" }
 db-stats = { path = "../../crates/db-stats" }
 db-storage = { path = "../../crates/db-storage" }
 db-telemetry = { path = "../../crates/db-telemetry" }
+futures-util = "0.3.34"
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-actix-web = "0.7.25"
+uuid.workspace = true

@@ -9,5 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+actix-web = { version = "4.25.0", default-features = false, features = ["macros"] }
 serde = { workspace = true }
+serde_json.workspace = true
 thiserror = { workspace = true }

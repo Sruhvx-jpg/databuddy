@@ -9,4 +9,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+actix-web = { version = "4.25.0", default-features = false, features = ["macros"] }
 tracing = { workspace = true }
+tracing-actix-web = "0.7.25"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json", "fmt", "registry"] }
+uuid.workspace = true
