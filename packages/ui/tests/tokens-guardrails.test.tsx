@@ -28,6 +28,16 @@ const UI_SOURCE_PATHS = [
   "../src/primitives/Skeleton.tsx",
   "../src/primitives/AlertBanner.tsx",
   "../src/primitives/Toast.tsx",
+  "../src/composites/CreditBalancePill.tsx",
+  "../src/composites/SidebarNav.tsx",
+  "../src/composites/DataTable.tsx",
+  "../src/composites/StatMetricCard.tsx",
+  "../src/composites/FileDropzone.tsx",
+  "../src/composites/SolidBarChart.tsx",
+  "../src/composites/CorrelationMatrix.tsx",
+  "../src/composites/DiffPreviewTable.tsx",
+  "../src/composites/AgentMessageBubble.tsx",
+  "../src/composites/ToolCallChip.tsx",
 ] as const;
 
 describe("@databuddy/ui design tokens and visual guardrails", () => {

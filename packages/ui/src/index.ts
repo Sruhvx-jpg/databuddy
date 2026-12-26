@@ -49,3 +49,58 @@ export {
   type AlertBannerTone,
 } from "./primitives/AlertBanner.js";
 export { Toast, type ToastProps, type ToastTone } from "./primitives/Toast.js";
+
+export {
+  CreditBalancePill,
+  type CreditBalancePillProps,
+} from "./composites/CreditBalancePill.js";
+export {
+  SIDEBAR_NAV_ITEMS,
+  SidebarNav,
+  type SidebarNavItem,
+  type SidebarNavLinkRenderProps,
+  type SidebarNavProps,
+  type SidebarNavTab,
+} from "./composites/SidebarNav.js";
+export {
+  DataTable,
+  type DataTableAlign,
+  type DataTableColumn,
+  type DataTableProps,
+} from "./composites/DataTable.js";
+export {
+  StatMetricCard,
+  type StatMetricBadge,
+  type StatMetricCardProps,
+} from "./composites/StatMetricCard.js";
+export {
+  FileDropzone,
+  type FileDropzoneProps,
+} from "./composites/FileDropzone.js";
+export {
+  SolidBarChart,
+  type SolidBarChartDatum,
+  type SolidBarChartOrientation,
+  type SolidBarChartProps,
+  type SolidBarTone,
+} from "./composites/SolidBarChart.js";
+export {
+  CorrelationMatrix,
+  type CorrelationMatrixProps,
+  type CorrelationPair,
+} from "./composites/CorrelationMatrix.js";
+export {
+  DiffPreviewTable,
+  type DiffPreviewRow,
+  type DiffPreviewTableProps,
+} from "./composites/DiffPreviewTable.js";
+export {
+  AgentMessageBubble,
+  type AgentMessageBubbleProps,
+  type AgentMessageRole,
+} from "./composites/AgentMessageBubble.js";
+export {
+  ToolCallChip,
+  type ToolCallChipProps,
+  type ToolCallStatus,
+} from "./composites/ToolCallChip.js";
