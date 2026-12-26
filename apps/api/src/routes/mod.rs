@@ -1,7 +1,10 @@
 pub mod auth;
+pub mod cleaning;
 pub mod credits;
 pub mod data;
 pub mod health;
+pub mod mcp;
+pub mod statistics;
 
 use actix_web::web;
 
@@ -12,6 +15,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
             .configure(health::configure)
             .configure(auth::configure)
             .configure(credits::configure)
-            .configure(data::configure),
+            .configure(data::configure)
+            .configure(statistics::configure)
+            .configure(cleaning::configure),
     );
 }

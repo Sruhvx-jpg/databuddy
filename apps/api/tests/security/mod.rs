@@ -902,3 +902,312 @@ async fn sql_injection_table_name_and_sqlite_traversal_rejected_with_400() -> Te
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn cross_tenant_idor_blocked_across_statistics_cleaning_and_mcp() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // Create User A and User B
+    let signup_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "idor.alpha@gmail.com",
+                "username": "idor_alpha",
+                "password": "IdorAlphaPassword1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_a.status(), StatusCode::CREATED);
+    let (cookie_a, token_a) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_a)?)?;
+    let bearer_a = format!("Bearer {token_a}");
+
+    let signup_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "idor.beta@gmail.com",
+                "username": "idor_beta",
+                "password": "IdorBetaPassword1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_b.status(), StatusCode::CREATED);
+    let (cookie_b, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_b)?)?;
+
+    // User B uploads a private dataset and applies a cleaning sidecar
+    let boundary = "----IdorStatsBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        Some("BetaPrivate"),
+        "beta.csv",
+        b"name,salary\n  bob ,100\ncarol,200\n",
+    );
+    let upload_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_b.status(), StatusCode::CREATED);
+    let upload_b_json: Value = actix_test::read_body_json(upload_b).await;
+    let user_b_dataset_id = upload_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing user B dataset id")?
+        .to_owned();
+
+    let clean_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .set_json(json!({
+                "datasetId": user_b_dataset_id,
+                "columnName": "name",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clean_b.status(), StatusCode::CREATED);
+
+    // 1. User A cannot access ANY /api/v1/statistics/{user_b_id}/* route -> 404 NOT_FOUND
+    for uri in [
+        format!("/api/v1/statistics/{user_b_dataset_id}/profile"),
+        format!("/api/v1/statistics/{user_b_dataset_id}/columns/salary"),
+        format!("/api/v1/statistics/{user_b_dataset_id}/correlations"),
+        format!("/api/v1/statistics/{user_b_dataset_id}/outliers/salary"),
+        format!("/api/v1/statistics/{user_b_dataset_id}/duplicates"),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&uri)
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for cross-tenant GET {uri}"
+        );
+        let body_json: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(body_json["code"], json!("NOT_FOUND"));
+    }
+
+    // 2. User A cannot access ANY /api/v1/cleaning/* route on User B's dataset -> 404 NOT_FOUND
+    for uri in [
+        format!("/api/v1/cleaning/{user_b_dataset_id}/sidecars"),
+        format!("/api/v1/cleaning/{user_b_dataset_id}/preview/name"),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&uri)
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body_json: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(body_json["code"], json!("NOT_FOUND"));
+    }
+
+    let apply_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({
+                "datasetId": user_b_dataset_id,
+                "columnName": "name",
+                "transform": "to_uppercase"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(apply_idor.status(), StatusCode::NOT_FOUND);
+
+    let revert_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/revert")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({
+                "datasetId": user_b_dataset_id,
+                "columnName": "name"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(revert_idor.status(), StatusCode::NOT_FOUND);
+
+    // 3. User A cannot invoke ANY dataset-scoped MCP tool on User B's dataset -> "dataset not found"
+    let mcp_idor_calls = [
+        json!({ "name": "profile_dataset", "arguments": { "dataset_id": user_b_dataset_id } }),
+        json!({ "name": "column_statistics", "arguments": { "dataset_id": user_b_dataset_id, "column_name": "salary" } }),
+        json!({ "name": "detect_outliers", "arguments": { "dataset_id": user_b_dataset_id, "column_name": "salary" } }),
+        json!({ "name": "find_duplicates", "arguments": { "dataset_id": user_b_dataset_id } }),
+        json!({ "name": "clean_column", "arguments": { "dataset_id": user_b_dataset_id, "column_name": "name", "transform": "to_uppercase" } }),
+        json!({ "name": "revert_column_cleaning", "arguments": { "dataset_id": user_b_dataset_id, "column_name": "name" } }),
+    ];
+
+    for (idx, params) in mcp_idor_calls.into_iter().enumerate() {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/mcp")
+                .insert_header((header::AUTHORIZATION, bearer_a.as_str()))
+                .set_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rpc: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(rpc["result"]["isError"], json!(true));
+        let err_text = rpc["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing MCP error text")?;
+        assert!(
+            err_text.contains("dataset not found"),
+            "expected 'dataset not found' for cross-tenant MCP call, got: {err_text}"
+        );
+    }
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn mcp_rejects_unauthenticated_tampered_expired_jwt_and_disallowed_tools() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "mcp.sec@gmail.com",
+                "username": "mcp_sec",
+                "password": "McpSecPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (_, valid_token) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    // 1. Unauthenticated POST /mcp (initialize, tools/list, tools/call) & DELETE /mcp -> 401
+    for method in ["initialize", "tools/list", "tools/call"] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/mcp")
+                .set_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {}
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let unauth_del = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete().uri("/mcp").to_request(),
+    )
+    .await;
+    assert_eq!(unauth_del.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Tampered JWT & expired JWT on POST /mcp -> 401
+    let tampered = format!("{valid_token}tampered");
+    let tampered_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {tampered}")))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(tampered_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let past_iat = OffsetDateTime::now_utc().unix_timestamp() - 300;
+    let expired_token = env.state.jwt.issue_at(user_id, past_iat, 60)?;
+    let expired_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, format!("Bearer {expired_token}")))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(expired_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Disallowed destructive tools (`delete_dataset`, `connect_database`) rejected with -32601
+    for bad_tool in ["delete_dataset", "connect_database"] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/mcp")
+                .insert_header((header::AUTHORIZATION, format!("Bearer {valid_token}")))
+                .set_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "tools/call",
+                    "params": {
+                        "name": bad_tool,
+                        "arguments": {}
+                    }
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rpc: Value = actix_test::read_body_json(resp).await;
+        assert_eq!(rpc["error"]["code"], json!(-32601));
+        assert!(
+            rpc["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(bad_tool))
+        );
+    }
+
+    Ok(())
+}

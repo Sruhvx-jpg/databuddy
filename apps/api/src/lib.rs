@@ -69,7 +69,8 @@ pub fn configure_app(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
     cfg.app_data(state)
         .app_data(json_cfg)
         .app_data(query_cfg)
-        .configure(routes::configure_routes);
+        .configure(routes::configure_routes)
+        .configure(routes::mcp::configure);
 }
 
 /// Constructs the full Actix application with tracing, request-id correlation, security headers, CORS, and routes.

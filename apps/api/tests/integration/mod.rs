@@ -797,3 +797,716 @@ async fn data_connect_sql_sqlite_snapshot_encrypts_credentials_and_hides_uri() -
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn statistics_and_cleaning_lifecycle_zero_credits_and_revert() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "stats.lifecycle@gmail.com",
+                "username": "stats_lifecycle",
+                "password": "StatsPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    // 12 rows: 1 duplicate full row ("  nyc ",10,20), 1 null in score, exact mean=100.0,
+    // 1 outlier at row 11 (score=1000, z=3.162 > 3.0), perfect correlation score <-> bonus (r=1.0).
+    let csv_payload = concat!(
+        "city,score,bonus\n",
+        "  nyc ,10,20\n",
+        "  nyc ,10,20\n",
+        "la,,40\n",
+        "chicago,10,20\n",
+        "boston,10,20\n",
+        "seattle,10,20\n",
+        "austin,10,20\n",
+        "denver,10,20\n",
+        "miami,10,20\n",
+        "dallas,10,20\n",
+        "tampa,10,20\n",
+        "outlier,1000,2000\n",
+    )
+    .as_bytes();
+
+    let boundary = "----StatsFlowBoundary1";
+    let body = build_multipart_upload(boundary, Some("Metrics"), "metrics.csv", csv_payload);
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_json: Value = actix_test::read_body_json(upload_resp).await;
+    let dataset_id = upload_json["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+
+    // 1. GET /api/v1/statistics/{id}/profile
+    let profile_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/profile"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(profile_resp.status(), StatusCode::OK);
+    let profile_json: Value = actix_test::read_body_json(profile_resp).await;
+    assert_eq!(profile_json["data"]["rowCount"], json!(12));
+    assert_eq!(profile_json["data"]["columnCount"], json!(3));
+    assert_eq!(profile_json["data"]["duplicateRowCount"], json!(1));
+
+    // 2. GET /api/v1/statistics/{id}/columns/score?topN=5
+    let score_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/statistics/{dataset_id}/columns/score?topN=5"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(score_resp.status(), StatusCode::OK);
+    let score_json: Value = actix_test::read_body_json(score_resp).await;
+    assert_eq!(score_json["data"]["totalCount"], json!(12));
+    assert_eq!(score_json["data"]["nullCount"], json!(1));
+    let mean = score_json["data"]["numeric"]["mean"]
+        .as_f64()
+        .ok_or("missing numeric mean")?;
+    assert!((mean - 100.0).abs() < 1e-6);
+    assert_eq!(score_json["data"]["numeric"]["outlierCount"], json!(1));
+
+    // 3. GET /api/v1/statistics/{id}/correlations
+    let corr_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/correlations"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(corr_resp.status(), StatusCode::OK);
+    let corr_json: Value = actix_test::read_body_json(corr_resp).await;
+    let pearson_r = corr_json["data"]["pairs"][0]["pearsonR"]
+        .as_f64()
+        .ok_or("missing pearsonR")?;
+    assert!((pearson_r - 1.0).abs() < 1e-6);
+
+    // 4. GET /api/v1/statistics/{id}/outliers/score?zThreshold=3.0
+    let out_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/statistics/{dataset_id}/outliers/score?zThreshold=3.0"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(out_resp.status(), StatusCode::OK);
+    let out_json: Value = actix_test::read_body_json(out_resp).await;
+    assert_eq!(out_json["data"]["outlierCount"], json!(1));
+    assert_eq!(out_json["data"]["sampleRowIds"], json!([11]));
+
+    // 5. GET /api/v1/statistics/{id}/duplicates & ?column=city
+    let dup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/duplicates"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dup_resp.status(), StatusCode::OK);
+    let dup_json: Value = actix_test::read_body_json(dup_resp).await;
+    assert_eq!(dup_json["data"]["duplicateRowCount"], json!(1));
+    assert_eq!(dup_json["data"]["sampleRowIds"], json!([1]));
+
+    // Error status checks: unknown column -> 400; non-numeric outlier -> 422
+    let bad_col_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/statistics/{dataset_id}/columns/nonexistent"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_col_resp.status(), StatusCode::BAD_REQUEST);
+
+    let non_num_out_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/outliers/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(non_num_out_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. POST /api/v1/cleaning/apply (trim_whitespace on city)
+    let trim_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "city",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(trim_resp.status(), StatusCode::CREATED);
+    let trim_json: Value = actix_test::read_body_json(trim_resp).await;
+    assert_eq!(trim_json["data"]["sidecar"]["active"], json!(true));
+    assert_eq!(
+        trim_json["data"]["sidecar"]["transform"],
+        json!("trim_whitespace")
+    );
+    assert_eq!(trim_json["data"]["preview"]["changedRowCount"], json!(2));
+
+    // 7. POST /api/v1/cleaning/apply (fill_null_mean on score)
+    let fill_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "score",
+                "transform": "fill_null_mean"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(fill_resp.status(), StatusCode::CREATED);
+    let fill_json: Value = actix_test::read_body_json(fill_resp).await;
+    assert_eq!(fill_json["data"]["preview"]["changedRowCount"], json!(1));
+
+    // 8. GET /api/v1/cleaning/{id}/preview/city & /sidecars
+    let preview_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{dataset_id}/preview/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let preview_json: Value = actix_test::read_body_json(preview_resp).await;
+    assert_eq!(preview_json["data"]["changedRowCount"], json!(2));
+    assert_eq!(preview_json["data"]["rows"][0]["rawValue"], json!("  nyc "));
+    assert_eq!(
+        preview_json["data"]["rows"][0]["cleanedValue"],
+        json!("nyc")
+    );
+    assert_eq!(preview_json["data"]["rows"][0]["changed"], json!(true));
+
+    let sidecars_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{dataset_id}/sidecars"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sidecars_resp.status(), StatusCode::OK);
+    let sidecars_json: Value = actix_test::read_body_json(sidecars_resp).await;
+    assert_eq!(
+        sidecars_json["data"]["sidecars"]
+            .as_array()
+            .ok_or("missing sidecars")?
+            .len(),
+        2
+    );
+
+    // 9. Verify updated column_statistics reflects cleaned values
+    let cleaned_city_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(cleaned_city_resp.status(), StatusCode::OK);
+    let cleaned_city_json: Value = actix_test::read_body_json(cleaned_city_resp).await;
+    assert_eq!(
+        cleaned_city_json["data"]["topValues"][0]["value"],
+        json!("nyc")
+    );
+
+    let cleaned_score_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/score"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(cleaned_score_resp.status(), StatusCode::OK);
+    let cleaned_score_json: Value = actix_test::read_body_json(cleaned_score_resp).await;
+    assert_eq!(cleaned_score_json["data"]["nullCount"], json!(0));
+
+    // 10. POST /api/v1/cleaning/revert on city and score -> original raw values restored
+    for col in ["city", "score"] {
+        let rev_resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/revert")
+                .insert_header((header::COOKIE, cookie_pair.as_str()))
+                .set_json(json!({
+                    "datasetId": dataset_id,
+                    "columnName": col
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+        let rev_json: Value = actix_test::read_body_json(rev_resp).await;
+        assert_eq!(rev_json["data"]["reverted"], json!(true));
+        assert_eq!(rev_json["data"]["columnName"], json!(col));
+    }
+
+    let restored_city_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let restored_city_json: Value = actix_test::read_body_json(restored_city_resp).await;
+    assert_eq!(
+        restored_city_json["data"]["topValues"][0]["value"],
+        json!("  nyc ")
+    );
+
+    let restored_score_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/score"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let restored_score_json: Value = actix_test::read_body_json(restored_score_resp).await;
+    assert_eq!(restored_score_json["data"]["nullCount"], json!(1));
+
+    // Reverted column preview returns 404 NOT_FOUND
+    let no_preview_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{dataset_id}/preview/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(no_preview_resp.status(), StatusCode::NOT_FOUND);
+
+    // Zero AI credits spent across all statistics & cleaning operations
+    let balance_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/credits/balance")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(balance_resp.status(), StatusCode::OK);
+    let balance_json: Value = actix_test::read_body_json(balance_resp).await;
+    assert_eq!(balance_json["data"]["creditsBalance"], json!(100));
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn mcp_streamable_http_full_flow_audit_and_rest_parity() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "mcp.flow@gmail.com",
+                "username": "mcp_flow",
+                "password": "McpFlowPassword1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, jwt_token) =
+        parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+    let bearer = format!("Bearer {jwt_token}");
+
+    let csv_payload = concat!(
+        "region,amount\n",
+        "  west ,10\n",
+        "  west ,10\n",
+        "east,10\n",
+        "north,10\n",
+        "south,10\n",
+        "central,10\n",
+        "metro,10\n",
+        "rural,10\n",
+        "urban,10\n",
+        "coast,10\n",
+        "spike,1000\n",
+    )
+    .as_bytes();
+    let boundary = "----McpParityBoundary";
+    let body = build_multipart_upload(boundary, Some("Sales"), "sales.csv", csv_payload);
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_json: Value = actix_test::read_body_json(upload_resp).await;
+    let dataset_id = upload_json["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+
+    // 1. GET /mcp -> 405 Method Not Allowed
+    let get_mcp_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get().uri("/mcp").to_request(),
+    )
+    .await;
+    assert_eq!(get_mcp_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 2. initialize
+    let init_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let init_json: Value = actix_test::read_body_json(init_resp).await;
+    assert_eq!(init_json["result"]["protocolVersion"], json!("2025-03-26"));
+    assert_eq!(
+        init_json["result"]["serverInfo"]["name"],
+        json!("databuddy-mcp")
+    );
+    assert_eq!(
+        init_json["result"]["capabilities"]["tools"]["listChanged"],
+        json!(false)
+    );
+
+    // 3. notifications/initialized (no id) -> 202 Accepted empty body
+    let notif_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+    let notif_bytes = actix_test::read_body(notif_resp).await;
+    assert!(notif_bytes.is_empty());
+
+    // 4. ping -> 200 OK {}
+    let ping_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ping_resp.status(), StatusCode::OK);
+    let ping_json: Value = actix_test::read_body_json(ping_resp).await;
+    assert_eq!(ping_json["result"], json!({}));
+
+    // 5. tools/list -> exact 7 non-destructive tools
+    let list_tools_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list_tools_resp.status(), StatusCode::OK);
+    let list_tools_json: Value = actix_test::read_body_json(list_tools_resp).await;
+    let tools = list_tools_json["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?;
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(tool_names, db_mcp::ALLOWED_MCP_TOOLS.to_vec());
+
+    // 6. tools/call: list_datasets
+    let list_ds_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "list_datasets", "arguments": {} }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list_ds_resp.status(), StatusCode::OK);
+    let list_ds_rpc: Value = actix_test::read_body_json(list_ds_resp).await;
+    assert_eq!(list_ds_rpc["result"]["isError"], json!(false));
+    let list_ds_payload: Value = serde_json::from_str(
+        list_ds_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing content[0].text")?,
+    )?;
+    assert_eq!(list_ds_payload["datasets"][0]["id"], json!(dataset_id));
+
+    // 7. Numerical parity: MCP profile_dataset == REST GET /api/v1/statistics/{id}/profile
+    let rest_profile_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/profile"))
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .to_request(),
+    )
+    .await;
+    let rest_profile_json: Value = actix_test::read_body_json(rest_profile_resp).await;
+
+    let mcp_profile_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "profile_dataset",
+                    "arguments": { "dataset_id": dataset_id }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    let mcp_profile_rpc: Value = actix_test::read_body_json(mcp_profile_resp).await;
+    assert_eq!(mcp_profile_rpc["result"]["isError"], json!(false));
+    let mcp_profile_payload: Value = serde_json::from_str(
+        mcp_profile_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing profile text")?,
+    )?;
+    assert_eq!(mcp_profile_payload, rest_profile_json["data"]);
+
+    // 8. Numerical parity: MCP column_statistics == REST GET /api/v1/statistics/{id}/columns/amount
+    let rest_col_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/statistics/{dataset_id}/columns/amount?topN=5"
+            ))
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .to_request(),
+    )
+    .await;
+    let rest_col_json: Value = actix_test::read_body_json(rest_col_resp).await;
+
+    let mcp_col_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "column_statistics",
+                    "arguments": {
+                        "dataset_id": dataset_id,
+                        "column_name": "amount",
+                        "top_n": 5
+                    }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    let mcp_col_rpc: Value = actix_test::read_body_json(mcp_col_resp).await;
+    assert_eq!(mcp_col_rpc["result"]["isError"], json!(false));
+    let mcp_col_payload: Value = serde_json::from_str(
+        mcp_col_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing column_statistics text")?,
+    )?;
+    assert_eq!(mcp_col_payload, rest_col_json["data"]);
+
+    // 9. MCP clean_column -> REST immediately sees cleaned column values
+    let mcp_clean_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "clean_column",
+                    "arguments": {
+                        "dataset_id": dataset_id,
+                        "column_name": "region",
+                        "transform": "trim_whitespace"
+                    }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    let mcp_clean_rpc: Value = actix_test::read_body_json(mcp_clean_resp).await;
+    assert_eq!(mcp_clean_rpc["result"]["isError"], json!(false));
+    let mcp_clean_payload: Value = serde_json::from_str(
+        mcp_clean_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing clean_column text")?,
+    )?;
+    assert_eq!(mcp_clean_payload["preview"]["changedRowCount"], json!(2));
+
+    let rest_region_cleaned = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/region"))
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .to_request(),
+    )
+    .await;
+    let rest_region_json: Value = actix_test::read_body_json(rest_region_cleaned).await;
+    assert_eq!(
+        rest_region_json["data"]["topValues"][0]["value"],
+        json!("west")
+    );
+
+    // 10. MCP revert_column_cleaning -> raw values restored
+    let mcp_revert_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "revert_column_cleaning",
+                    "arguments": {
+                        "dataset_id": dataset_id,
+                        "column_name": "region"
+                    }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    let mcp_revert_rpc: Value = actix_test::read_body_json(mcp_revert_resp).await;
+    assert_eq!(mcp_revert_rpc["result"]["isError"], json!(false));
+
+    let rest_region_reverted = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/region"))
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .to_request(),
+    )
+    .await;
+    let rest_region_rev_json: Value = actix_test::read_body_json(rest_region_reverted).await;
+    assert_eq!(
+        rest_region_rev_json["data"]["topValues"][0]["value"],
+        json!("  west ")
+    );
+
+    // 11. DELETE /mcp -> 200 OK
+    let del_mcp_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_mcp_resp.status(), StatusCode::OK);
+
+    // 12. Verify MCP_TOOL_CALL & CLEAN_APPLY audit logs and intact hash chain
+    let audits = env.db.list_audit_logs_for_user(user_id, 50).await?;
+    let mcp_audits: Vec<_> = audits
+        .iter()
+        .filter(|e| e.action == AuditAction::McpToolCall)
+        .collect();
+    assert_eq!(mcp_audits.len(), 5);
+    assert!(audits.iter().any(|e| e.action == AuditAction::CleanApply));
+    assert!(env.db.verify_audit_chain().await?);
+
+    Ok(())
+}

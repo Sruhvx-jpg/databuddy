@@ -5,6 +5,7 @@ use db_crypto::{
     Aes256GcmCipher, Argon2PasswordHasher, CryptoError, JwtService, PasswordHasher, SsrfValidator,
 };
 use db_db::Database;
+use db_stats::DataFusionStatsEngine;
 use db_storage::ObjectStoreBackend;
 
 use crate::middleware::RateLimiter;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Database,
     pub storage: Arc<ObjectStoreBackend>,
+    pub stats: Arc<DataFusionStatsEngine>,
     pub hasher: Arc<Argon2PasswordHasher>,
     pub jwt: Arc<JwtService>,
     pub cipher: Arc<Aes256GcmCipher>,
@@ -56,12 +58,17 @@ impl AppState {
         let jwt = JwtService::new(config.jwt_secret.expose().as_bytes().to_vec())?;
         let cipher = Aes256GcmCipher::new(*config.master_encryption_key.as_bytes());
         let ssrf = SsrfValidator::new(config.allow_private_endpoints);
+        let stats = DataFusionStatsEngine::new(
+            config.datafusion_memory_limit_bytes,
+            config.datafusion_query_timeout_ms,
+        );
         let dummy_password_hash = hasher.hash_password("databuddy-dummy-timing-shield-password")?;
 
         Ok(Self {
             config: Arc::new(config),
             db,
             storage: Arc::new(storage),
+            stats: Arc::new(stats),
             hasher: Arc::new(hasher),
             jwt: Arc::new(jwt),
             cipher: Arc::new(cipher),

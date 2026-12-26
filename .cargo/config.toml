@@ -1,0 +1,4 @@
+[build]
+# Cap parallel rustc/linker jobs to 1 so linking DataFusion + Arrow test binaries
+# never runs multiple linkers simultaneously or spikes host RAM.
+jobs = 1

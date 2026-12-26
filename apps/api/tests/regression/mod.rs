@@ -368,3 +368,227 @@ async fn base_parquet_remains_immutable_across_sidecar_and_opt_in_export() -> Te
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn base_parquet_sha256_immutable_across_rest_and_mcp_cleaning_and_external_parquet_without_row_id()
+-> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "reg.clean@gmail.com",
+                "username": "reg_clean",
+                "password": "RegCleanPassword1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, jwt_token) =
+        parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+    let bearer = format!("Bearer {jwt_token}");
+
+    // Part 1: CSV upload -> REST cleaning -> MCP cleaning -> base Parquet SHA-256 strictly identical
+    let boundary_csv = "----RegCsvBoundary";
+    let csv_body = build_multipart_upload(
+        boundary_csv,
+        Some("ImmutClean"),
+        "immut_clean.csv",
+        b"city,amount\n  nyc ,10\nLA,\n  chicago ,30\n",
+    );
+    let csv_upload = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary_csv}"),
+            ))
+            .set_payload(csv_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(csv_upload.status(), StatusCode::CREATED);
+    let csv_upload_json: Value = actix_test::read_body_json(csv_upload).await;
+    let csv_dataset_id = Uuid::parse_str(
+        csv_upload_json["data"]["id"]
+            .as_str()
+            .ok_or("missing csv dataset id")?,
+    )?;
+    let csv_base_key = base_parquet_key(user_id, csv_dataset_id);
+    let csv_base_before = env.state.storage.get_bytes(&csv_base_key).await?;
+    let csv_sha_before = sha256_hex(&csv_base_before);
+
+    // REST POST /api/v1/cleaning/apply
+    let rest_clean = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": csv_dataset_id,
+                "columnName": "city",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest_clean.status(), StatusCode::CREATED);
+
+    let csv_base_after_rest = env.state.storage.get_bytes(&csv_base_key).await?;
+    assert_eq!(csv_base_after_rest, csv_base_before);
+    assert_eq!(sha256_hex(&csv_base_after_rest), csv_sha_before);
+
+    // MCP clean_column on the same column + numeric column
+    let mcp_clean = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header((header::AUTHORIZATION, bearer.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "clean_column",
+                    "arguments": {
+                        "dataset_id": csv_dataset_id.to_string(),
+                        "column_name": "city",
+                        "transform": "to_uppercase"
+                    }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(mcp_clean.status(), StatusCode::OK);
+    let mcp_clean_rpc: Value = actix_test::read_body_json(mcp_clean).await;
+    assert_eq!(mcp_clean_rpc["result"]["isError"], json!(false));
+
+    let csv_base_after_mcp = env.state.storage.get_bytes(&csv_base_key).await?;
+    assert_eq!(csv_base_after_mcp, csv_base_before);
+    assert_eq!(sha256_hex(&csv_base_after_mcp), csv_sha_before);
+
+    // Part 2: Messy/nullable external Parquet WITHOUT __row_id profiled & cleaned via HTTP
+    let external_parquet_bytes: &[u8] = include_bytes!("messy_no_row_id.parquet");
+    let pre_inspection = inspect_and_validate_parquet(external_parquet_bytes, 1024 * 1024)?;
+    assert!(!pre_inspection.has_row_id);
+    assert_eq!(pre_inspection.row_count, 6);
+
+    let boundary_ext = "----RegExtParquetBoundary";
+    let ext_body = build_multipart_upload(
+        boundary_ext,
+        Some("MessyExternal"),
+        "messy_external.parquet",
+        external_parquet_bytes,
+    );
+    let ext_upload = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary_ext}"),
+            ))
+            .set_payload(ext_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ext_upload.status(), StatusCode::CREATED);
+    let ext_upload_json: Value = actix_test::read_body_json(ext_upload).await;
+    assert_eq!(ext_upload_json["data"]["hasRowId"], json!(false));
+    let ext_dataset_id = Uuid::parse_str(
+        ext_upload_json["data"]["id"]
+            .as_str()
+            .ok_or("missing ext dataset id")?,
+    )?;
+    let ext_base_key = base_parquet_key(user_id, ext_dataset_id);
+    let ext_sha_before = sha256_hex(&env.state.storage.get_bytes(&ext_base_key).await?);
+
+    // Profile & column stats on external Parquet without __row_id
+    let ext_profile = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{ext_dataset_id}/profile"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ext_profile.status(), StatusCode::OK);
+    let ext_profile_json: Value = actix_test::read_body_json(ext_profile).await;
+    assert_eq!(ext_profile_json["data"]["rowCount"], json!(6));
+    assert_eq!(ext_profile_json["data"]["columnCount"], json!(2));
+    assert_eq!(ext_profile_json["data"]["duplicateRowCount"], json!(1));
+
+    // Clean both nullable string (`label`) and nullable float (`amount`) columns via HTTP
+    let ext_trim = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ext_dataset_id,
+                "columnName": "label",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ext_trim.status(), StatusCode::CREATED);
+    let ext_trim_json: Value = actix_test::read_body_json(ext_trim).await;
+    assert_eq!(
+        ext_trim_json["data"]["preview"]["changedRowCount"],
+        json!(3)
+    );
+
+    let ext_fill = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ext_dataset_id,
+                "columnName": "amount",
+                "transform": "fill_null_median"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ext_fill.status(), StatusCode::CREATED);
+    let ext_fill_json: Value = actix_test::read_body_json(ext_fill).await;
+    assert_eq!(
+        ext_fill_json["data"]["preview"]["changedRowCount"],
+        json!(2)
+    );
+
+    // Preview sidecar diff on external Parquet without __row_id
+    let ext_preview = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{ext_dataset_id}/preview/label"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ext_preview.status(), StatusCode::OK);
+    let ext_preview_json: Value = actix_test::read_body_json(ext_preview).await;
+    assert_eq!(ext_preview_json["data"]["changedRowCount"], json!(3));
+
+    // Verify external base Parquet SHA-256 remained strictly immutable
+    let ext_sha_after = sha256_hex(&env.state.storage.get_bytes(&ext_base_key).await?);
+    assert_eq!(ext_sha_after, ext_sha_before);
+
+    Ok(())
+}

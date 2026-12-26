@@ -40,3 +40,17 @@ time = { version = "0.3.41", features = ["serde-human-readable", "formatting", "
 async-trait = "0.1.88"
 tokio = { version = "1.44.2", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = "0.1.41"
+
+[profile.dev]
+# Keep stack traces on workspace crates while stripping heavy dependency DWARF
+# so DataFusion/Arrow/Parquet linking stays under ~300 MB RAM.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false
