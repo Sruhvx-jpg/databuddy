@@ -9,5 +9,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+actix-web = { version = "4.25.0", default-features = false, features = ["macros"] }
+db-crypto = { version = "0.1.0", path = "../db-crypto" }
+db-db = { version = "0.1.0", path = "../db-db" }
+db-stats = { version = "0.1.0", path = "../db-stats" }
+db-storage = { version = "0.1.0", path = "../db-storage" }
 serde = { workspace = true }
+serde_json.workspace = true
 thiserror = { workspace = true }
+tokio.workspace = true
+uuid.workspace = true

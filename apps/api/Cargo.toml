@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 actix-cors = "0.7.2"
+actix-multipart = "0.8.12"
 actix-web = { version = "4.25.0", default-features = false, features = ["macros", "compress-gzip"] }
+bytes = "1.12.2"
 cookie = "0.18"
 db-config = { path = "../../crates/db-config" }
 db-crypto = { path = "../../crates/db-crypto" }
@@ -23,8 +25,10 @@ db-telemetry = { path = "../../crates/db-telemetry" }
 futures-util = "0.3.34"
 serde.workspace = true
 serde_json.workspace = true
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "sqlite", "mysql", "uuid", "time"] }
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-actix-web = "0.7.25"
+url = "2.5.9"
 uuid.workspace = true
