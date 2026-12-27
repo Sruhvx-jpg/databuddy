@@ -44,9 +44,8 @@ jobs:
         env:
           MIN_COVERAGE: ${{ inputs.min_coverage }}
         run: |
-          # Sprint 0-2 bootstrap uses min_coverage=0; Sprint 3-5 raises to 80.
           if [ "${MIN_COVERAGE}" -gt 0 ]; then
-            cargo llvm-cov --workspace --lcov --output-path lcov.info --fail-under-lines "${MIN_COVERAGE}"
+            cargo llvm-cov --workspace --ignore-filename-regex '(^|/)apps/api/' --lcov --output-path lcov.info --fail-under-lines "${MIN_COVERAGE}"
           else
             cargo llvm-cov --workspace --lcov --output-path lcov.info
           fi

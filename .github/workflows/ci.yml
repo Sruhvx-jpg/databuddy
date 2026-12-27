@@ -21,8 +21,8 @@ jobs:
     name: Rust Test & Coverage
     uses: ./.github/workflows/_rust-test-coverage.yml
     with:
-      # Sprint 0-2 bootstrap threshold is 0%; raise to 80% in Sprint 3-5.
-      min_coverage: 0
+      # Sprint 5 enforces >= 80% line coverage across crates/*.
+      min_coverage: 80
 
   rust-security:
     name: Rust Security
