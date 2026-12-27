@@ -1923,6 +1923,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "db-data-ops"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "db-dataset",
+ "db-storage",
+ "parquet",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "db-dataset"
 version = "0.1.0"
 dependencies = [

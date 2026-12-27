@@ -9,6 +9,7 @@ members = [
     "crates/db-db",
     "crates/db-storage",
     "crates/db-dataset",
+    "crates/db-data-ops",
     "crates/db-stats",
     "crates/db-mcp",
 ]
