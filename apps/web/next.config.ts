@@ -15,6 +15,10 @@ const nextConfig: NextConfig = {
     "@databuddy/logger",
   ],
   productionBrowserSourceMaps: false,
+  experimental: {
+    // Allow local Ollama cold-loads and multi-step MCP streaming turns (>30s default).
+    proxyTimeout: 180_000,
+  },
   rewrites() {
     return Promise.resolve([
       {
