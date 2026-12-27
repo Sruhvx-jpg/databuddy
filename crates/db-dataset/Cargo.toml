@@ -1,0 +1,22 @@
+[package]
+name = "db-dataset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+arrow = { version = "60.3.0", features = ["csv"] }
+db-storage = { version = "0.1.0", path = "../db-storage" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+parquet = { version = "60.3.0", features = ["arrow"] }
+serde_json.workspace = true
