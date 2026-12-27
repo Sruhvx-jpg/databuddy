@@ -1,0 +1,19 @@
+# Agent UX v2 — Figma Handoff (BLOCKED: Starter Plan MCP Quota)
+
+- **Figma File**: `https://www.figma.com/design/I0pumVKkJMeOJ5Oh7OkWsE` (`fileKey`: `I0pumVKkJMeOJ5Oh7OkWsE`)
+- **Status**: **BLOCKED** — `use_figma` failed on initial call before any canvas mutation. Existing pages (`Components` `0:1`, `Screens` `2:2`) remain untouched.
+- **Exact Error**: `You've reached the Figma MCP tool call limit on the Starter plan. Upgrade your plan for more tool calls` (plan tier: `starter`, `seat: View` via `whoami`).
+- **Page / Node IDs**: **NONE** (`"Agent v2 — Sessions Overhaul"` not created; no node IDs fabricated).
+- **Verification Status**: **BLOCKED** (`use_figma` and `get_screenshot` could not execute due to Starter plan MCP rate-limit paywall).
+
+## Locked Agent v2 Spec (Aligned to Sprint 0 Frozen Tokens — Ready for Figma Replay or `/test` UI)
+
+- **Target Surface**: Strictly **Desktop Web (`1440×900` widescreen)** — desktop-first ergonomics, generous horizontal breathing room, crisp desktop popover density, zero mobile layouts/breakpoints targeted.
+- **Theme Guardrails**: Light Mode ONLY · Solid Colors ONLY (zero gradients) · Zero Emojis (Lucide icons only) · Zero version pills or fluff.
+- **Palette**: Canvas `#fbf7ee` | Surface `#fcf9f2` | Primary Text `#134e4a` | Secondary Text `#115e59` | Borders/Icons `#0f766e` | Primary CTA/Active `#ea580c` (hover `#f97316`) | Gold Accent `#d97706` (trim `#f59e0b`).
+- **Desktop Shell (1440×900)**: Fixed `SidebarNav` `240px` wide (`#fcf9f2`, `1.5px` right border `#0f766e`, 3 tabs: `Agent` active `#ea580c`, `Upload / Connect`, `Statistics`, `96 AI Credits` `#d97706` pill footer) + Main Workbench `1200px` (`#fbf7ee`).
+- **Top Session Control Bar**: Full workbench width × `56px` height (`#fcf9f2`, `1.5px` bottom border `#0f766e`, `32px` horizontal padding). Left: Sessions Dropdown Trigger (active title + message count badge + `Cmd/Ctrl + K` kbd hint + chevron) + `10px` gap + `+ New Chat` secondary button (`1.5px` `#0f766e` outline). Right: Dataset Context Pill (`titanic.csv · 891 rows`, `#fcf9f2`, `1px` `#0f766e`) + `16px` gap + `"Open Statistics"` link (`#115e59`).
+- **Sessions Dropdown Popover**: `380px` wide desktop popover, `#fcf9f2`, `1.5px` `#0f766e` border, `8px` radius, solid offset shadow `4px 4px 0px #0f766e`, `12px` padding. Contains `Filter sessions...` input (`34px` h, right `Cmd/Ctrl + K` / `Esc` hint), `+ New Session` Sharp Orange `#ea580c` action row (`34px` h), and 4 dense desktop session rows (`48px` h, `3px` left `#ea580c` active bar, title, Teal dataset pill, relative timestamp, hover Trash icon).
+- **Editorial Chat Column (Frame 1 & 2)**: Centered `max-width: 860px`, `40px` horizontal padding, `20px` vertical message gap. User card (`#fcf9f2`, `1px` `#0f766e`, `8px` radius, `16px 20px` pad). Assistant block: Collapsible Tool Execution Rail (`profile_dataset`, `detect_outliers` chips with duration + `#d97706` verified dot), 3-col Key Findings Strip (`14px` gap, `StatMetricCard` mini-tiles: `Mean Fare: $32.20`, `Outliers (z>3): 20`, `Missing Age: 19.9%`), grounded bullet summary, follow-up chips (`Inspect outliers`, `Clean age nulls`).
+- **Docked Composer Card**: Sticky bottom inside `860px` column, `20px` bottom margin, `#fcf9f2`, `1.5px` `#0f766e` border, `12px` radius, `14px 16px` padding, min-height `112px` (top active dataset badge, multiline textarea, bottom row: `Enter to send · Shift + Enter for newline` `#115e59` kbd hint + Sharp Orange `#ea580c` `Send` button `36px` h).
+- **Fresh Empty Session (Frame 3)**: Centered `max-width: 720px` desktop stack: `40px` minimal geometric icon mark (`#0f766e`), `"Ask anything about your data"` (`Display/H1` `#134e4a`), 2×2 Starter Prompt Cards (`16px` gap, `#fcf9f2`, `1.5px` `#0f766e`, `8px` radius, `16px 20px` pad), Sharp Orange `"Add / Connect Data"` CTA (`40px` h).

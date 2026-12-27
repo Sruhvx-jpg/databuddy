@@ -9,8 +9,8 @@ import {
   uploadCsvViaUi,
 } from "../helpers/fixtures.js";
 
-test.describe("Agent MCP analytics and AI credit metering (US-6.1, US-7.2)", () => {
-  test("streams verified DataFusion MCP stats, deducts 2 credits, and blocks at 0 credits with 402 AlertBanner", async ({
+test.describe("Agent persistent sessions, MCP analytics, and AI credit metering (US-6.1, US-7.2)", () => {
+  test("creates & persists SQLite chat sessions across reload, supports + New chat & delete, streams MCP stats, deducts 2 credits, and blocks at 0 credits with 402 AlertBanner", async ({
     page,
   }) => {
     const user = createUniqueUser("agent");
@@ -35,9 +35,24 @@ test.describe("Agent MCP analytics and AI credit metering (US-6.1, US-7.2)", () 
     const datasetValue = await datasetSelect.inputValue();
     expect(datasetValue.length).toBeGreaterThan(0);
 
+    // Wait for assistant message persistence so reload verifies SQLite hydration deterministically.
+    const assistantPersistPromise = page.waitForResponse((response) => {
+      if (
+        !response.url().includes("/api/v1/sessions/") ||
+        !response.url().endsWith("/messages") ||
+        response.request().method() !== "POST" ||
+        response.status() !== 201
+      ) {
+        return false;
+      }
+      const postData = response.request().postData() ?? "";
+      return postData.includes('"role":"assistant"');
+    });
+
     // Send a prompt requesting column statistics for `revenue`.
+    const promptText = 'Compute column statistics for column "revenue"';
     const promptInput = page.locator("#agent-prompt-input");
-    await promptInput.fill('Compute column statistics for column "revenue"');
+    await promptInput.fill(promptText);
     await page.getByRole("button", { name: "Send" }).click();
 
     // Verify streaming assistant message renders with real Rust db-mcp ToolCallChip
@@ -69,9 +84,61 @@ test.describe("Agent MCP analytics and AI credit metering (US-6.1, US-7.2)", () 
       `nulls=${String(SALES_CSV_EXPECTED.revenue.nullCount)}`,
     );
 
+    await assistantPersistPromise;
+
+    // Verify real persistent session appears auto-titled in the sidebar under Agent.
+    const sessionsList = page.getByRole("list", {
+      name: "Agent chat sessions",
+    });
+    await expect(sessionsList).toContainText(promptText);
+
     // Verify sidebar CreditBalancePill drops from 100 AI Credits to 98 AI Credits.
     const creditsPill = page.locator(".db-credit-balance-pill");
     await expect(creditsPill).toContainText("98 AI Credits");
+
+    // Reload page and confirm SQLite session, assistant message, and MCP tool chip survive intact.
+    await page.reload();
+    await expect(sessionsList).toContainText(promptText);
+    await expect(assistantBubble.first()).toBeVisible();
+    await expect(
+      assistantBubble
+        .first()
+        .locator('.db-tool-call-chip[data-status="completed"]'),
+    ).toContainText("column_statistics");
+    await expect(assistantBubble.first()).toContainText(
+      `mean=${String(SALES_CSV_EXPECTED.revenue.mean)}`,
+    );
+
+    // Expand tool chip to inspect persisted verified JSON output.
+    await assistantBubble
+      .first()
+      .getByRole("button", { name: /inspect column_statistics json output/i })
+      .click();
+    await expect(
+      page.getByRole("region", {
+        name: /verified json output for column_statistics/i,
+      }),
+    ).toBeVisible();
+
+    // Create a brand-new chat via sidebar '+' button and verify empty onboarding view.
+    await page.getByRole("button", { name: "New chat session" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Ask anything about your data" }),
+    ).toBeVisible();
+    await expect(sessionsList).toContainText("New Chat");
+
+    // Delete the empty "New Chat" session and confirm we return to the persisted analytics session.
+    const newChatItem = sessionsList.locator('[role="listitem"]', {
+      hasText: "New Chat",
+    });
+    await newChatItem.hover();
+    await newChatItem
+      .getByRole("button", { name: "Delete session New Chat" })
+      .click();
+    await expect(newChatItem).toHaveCount(0);
+    await expect(assistantBubble.first()).toContainText(
+      `mean=${String(SALES_CSV_EXPECTED.revenue.mean)}`,
+    );
 
     // Drain remaining 98 credits to 0 via the internal credits reserve API.
     const authUser = await fetchAuthenticatedUser(page.request);

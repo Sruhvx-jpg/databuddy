@@ -4,12 +4,13 @@ import {
   AlertBanner,
   SidebarNav,
   Skeleton,
+  type SidebarChatSession,
   type SidebarNavLinkRenderProps,
   type SidebarNavTab,
 } from "@databuddy/ui";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { useWorkspace } from "./WorkspaceProvider";
 
 function resolveActiveTab(pathname: string | null): SidebarNavTab {
@@ -23,6 +24,30 @@ function resolveActiveTab(pathname: string | null): SidebarNavTab {
     return "statistics";
   }
   return "agent";
+}
+
+function formatRelativeTime(isoTimestamp: string): string {
+  const parsedMs = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsedMs)) {
+    return "";
+  }
+  const diffSeconds = Math.max(0, Math.floor((Date.now() - parsedMs) / 1000));
+  if (diffSeconds < 60) {
+    return "Just now";
+  }
+  const diffMinutes = Math.floor(diffSeconds / 60);
+  if (diffMinutes < 60) {
+    return `${String(diffMinutes)}m ago`;
+  }
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return `${String(diffHours)}h ago`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) {
+    return "Yesterday";
+  }
+  return `${String(diffDays)}d ago`;
 }
 
 function renderSidebarLink({
@@ -53,12 +78,41 @@ export interface WorkspaceShellProps {
 
 export function WorkspaceShell({ children }: WorkspaceShellProps) {
   const pathname = usePathname();
-  const { user, creditsBalance, loading, loggingOut, error, logout } =
-    useWorkspace();
+  const {
+    user,
+    creditsBalance,
+    loading,
+    loggingOut,
+    error,
+    sessions,
+    activeSessionId,
+    sessionSearchInputRef,
+    selectSession,
+    createNewSession,
+    deleteChatSession,
+    logout,
+  } = useWorkspace();
   const activeTab = resolveActiveTab(pathname);
 
+  const sidebarSessions = useMemo<readonly SidebarChatSession[]>(
+    () =>
+      sessions.map((session) => {
+        const datasetLabel = session.datasetName ?? "No dataset";
+        const relativeTime = formatRelativeTime(session.updatedAt);
+        return {
+          id: session.id,
+          title: session.title,
+          subtitle:
+            relativeTime.length > 0
+              ? `${datasetLabel} · ${relativeTime}`
+              : datasetLabel,
+        };
+      }),
+    [sessions],
+  );
+
   return (
-    <div className="flex min-h-screen w-full bg-[#fbf7ee] text-[#134e4a]">
+    <div className="flex h-screen w-full overflow-hidden bg-[#fbf7ee] text-[#134e4a]">
       <SidebarNav
         activeTab={activeTab}
         credits={creditsBalance}
@@ -68,9 +122,27 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
           void logout();
         }}
         renderLink={renderSidebarLink}
+        sessions={sidebarSessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={(sessionId) => {
+          selectSession(sessionId);
+        }}
+        onCreateSession={() => {
+          void createNewSession();
+        }}
+        onDeleteSession={(sessionId) => {
+          void deleteChatSession(sessionId);
+        }}
+        sessionSearchInputRef={sessionSearchInputRef}
       />
 
-      <main className="flex-1 min-w-0 bg-[#fbf7ee]">
+      <main
+        className={
+          activeTab === "agent"
+            ? "flex flex-1 min-w-0 h-full flex-col overflow-hidden bg-[#fbf7ee]"
+            : "flex-1 min-w-0 h-full overflow-y-auto bg-[#fbf7ee]"
+        }
+      >
         {loading && user === null ? (
           <div
             aria-label="Loading workspace"

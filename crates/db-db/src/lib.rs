@@ -4,6 +4,7 @@ mod audit;
 mod credits;
 mod pool;
 mod resources;
+mod sessions;
 mod users;
 
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ pub use crate::pool::{DbPool, init_pool};
 pub use crate::resources::{
     CleaningSidecarRecord, DataConnectionRecord, NewCleaningSidecar, NewDataConnection, NewDataset,
 };
+pub use crate::sessions::{ChatMessageRecord, ChatSessionRecord};
 
 /// Starter AI credits granted to every newly registered user (US-7.1).
 pub const STARTER_AI_CREDITS: i64 = 100;
@@ -537,6 +539,142 @@ mod tests {
             .map_err(|e| DbError::Internal(e.to_string()))?;
 
         assert!(!db.verify_audit_chain().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_sessions_crud_messages_cascade_and_cross_tenant_isolation() -> Result<(), DbError>
+    {
+        let env = TempSqliteDb::create().await?;
+        let db = &env.db;
+
+        let alice = db
+            .create_user_with_starter_credits("chat-a@example.com", "chata", "h", 100)
+            .await?;
+        let bob = db
+            .create_user_with_starter_credits("chat-b@example.com", "chatb", "h", 100)
+            .await?;
+
+        let ds_id = Uuid::new_v4();
+        let _ds = db
+            .create_dataset(NewDataset {
+                id: ds_id,
+                user_id: alice.id,
+                connection_id: None,
+                name: "revenue.csv".to_owned(),
+                source_type: "upload_csv".to_owned(),
+                storage_key: "datasets/revenue.parquet".to_owned(),
+                sha256_checksum: "deadbeef".to_owned(),
+                size_bytes: 512,
+                has_row_id: true,
+            })
+            .await?;
+
+        // Bob cannot create a session linked to Alice's dataset
+        assert!(matches!(
+            db.create_chat_session(bob.id, Some(ds_id), "Stolen").await,
+            Err(DbError::NotFound)
+        ));
+
+        // Alice creates two sessions: one unlinked, one linked to her dataset
+        let s1 = db.create_chat_session(alice.id, None, "New Chat").await?;
+        assert_eq!(s1.dataset_id, None);
+        assert_eq!(s1.dataset_name, None);
+        assert_eq!(s1.message_count, 0);
+
+        let s2 = db
+            .create_chat_session(alice.id, Some(ds_id), "Revenue Analysis")
+            .await?;
+        assert_eq!(s2.dataset_id, Some(ds_id));
+        assert_eq!(s2.dataset_name.as_deref(), Some("revenue.csv"));
+        assert_eq!(s2.message_count, 0);
+
+        // Append messages to s1 -> bumps message_count and updated_at
+        let m1 = db
+            .append_chat_message(alice.id, s1.id, "user", "Summarize revenue", "[]", None)
+            .await?;
+        let m2 = db
+            .append_chat_message(
+                alice.id,
+                s1.id,
+                "assistant",
+                "Total revenue is $1M.",
+                r#"[{"toolName":"dataset_summary","status":"completed"}]"#,
+                Some(2),
+            )
+            .await?;
+        assert_eq!(m1.role, "user");
+        assert_eq!(m2.credits_used, Some(2));
+
+        let msgs = db.list_chat_messages(alice.id, s1.id).await?;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, m1.id);
+        assert_eq!(msgs[1].id, m2.id);
+
+        // Listing sessions reflects message_count and updated_at DESC ordering (s1 most recent)
+        let listed = db.list_chat_sessions(alice.id).await?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, s1.id);
+        assert_eq!(listed[0].message_count, 2);
+        assert_eq!(listed[1].id, s2.id);
+        assert_eq!(listed[1].dataset_name.as_deref(), Some("revenue.csv"));
+
+        // Update session title while leaving dataset_id unchanged, then link & clear dataset_id
+        let renamed = db
+            .update_chat_session(alice.id, s2.id, Some("Renamed Analysis"), None)
+            .await?;
+        assert_eq!(renamed.title, "Renamed Analysis");
+        assert_eq!(renamed.dataset_id, Some(ds_id));
+        assert_eq!(renamed.dataset_name.as_deref(), Some("revenue.csv"));
+
+        let unlinked = db
+            .update_chat_session(alice.id, s2.id, None, Some(None))
+            .await?;
+        assert_eq!(unlinked.title, "Renamed Analysis");
+        assert_eq!(unlinked.dataset_id, None);
+        assert_eq!(unlinked.dataset_name, None);
+
+        // Cross-tenant isolation: Bob cannot read, update, delete, list messages, or append to Alice's session
+        assert_eq!(db.get_chat_session(bob.id, s1.id).await?, None);
+        assert!(matches!(
+            db.update_chat_session(bob.id, s1.id, Some("Hacked"), None)
+                .await,
+            Err(DbError::NotFound)
+        ));
+        assert!(!db.delete_chat_session(bob.id, s1.id).await?);
+        assert!(matches!(
+            db.list_chat_messages(bob.id, s1.id).await,
+            Err(DbError::NotFound)
+        ));
+        assert!(matches!(
+            db.append_chat_message(bob.id, s1.id, "user", "hi", "[]", None)
+                .await,
+            Err(DbError::NotFound)
+        ));
+
+        // Bob cannot update his own session to link Alice's dataset
+        let bob_session = db.create_chat_session(bob.id, None, "Bob Chat").await?;
+        assert!(matches!(
+            db.update_chat_session(bob.id, bob_session.id, None, Some(Some(ds_id)))
+                .await,
+            Err(DbError::NotFound)
+        ));
+
+        // Delete Alice's s1 -> cascades chat_messages
+        assert!(db.delete_chat_session(alice.id, s1.id).await?);
+        assert!(!db.delete_chat_session(alice.id, s1.id).await?);
+        assert_eq!(db.get_chat_session(alice.id, s1.id).await?, None);
+
+        let remaining_msgs: i64 =
+            sqlx::query("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?1")
+                .bind(s1.id.to_string())
+                .fetch_one(db.pool())
+                .await
+                .map_err(|e| DbError::Internal(e.to_string()))?
+                .try_get(0)
+                .map_err(|e| DbError::Internal(e.to_string()))?;
+        assert_eq!(remaining_msgs, 0);
+
         Ok(())
     }
 }

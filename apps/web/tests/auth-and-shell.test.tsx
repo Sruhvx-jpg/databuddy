@@ -285,7 +285,7 @@ describe("WorkspaceLayout", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders strictly 3 sidebar tabs in order, live 100 AI Credits, and logs out cleanly", async () => {
+  it("renders strictly 3 sidebar tabs in order, live 100 AI Credits, persistent chat sessions, and logs out cleanly", async () => {
     const user = userEvent.setup();
     fetchMock.mockImplementation((input) => {
       const url =
@@ -324,6 +324,28 @@ describe("WorkspaceLayout", () => {
           }),
         );
       }
+      if (url === "/api/v1/sessions") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: {
+              sessions: [
+                {
+                  id: "55555555-5555-4555-8555-555555555555",
+                  userId: "11111111-1111-1111-1111-111111111111",
+                  datasetId: "22222222-2222-4222-8222-222222222222",
+                  datasetName: "sales.csv",
+                  title: "Sales Revenue Audit",
+                  messageCount: 2,
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+            },
+          }),
+        );
+      }
       if (url === "/api/v1/auth/logout") {
         return Promise.resolve(
           jsonResponse({
@@ -350,17 +372,19 @@ describe("WorkspaceLayout", () => {
     const navLinks = Array.from(nav.querySelectorAll("a"));
     expect(navLinks).toHaveLength(3);
     expect(navLinks.map((link) => link.textContent)).toEqual([
-      "Agent",
       "Upload / Connect",
       "Statistics",
+      "Agent",
     ]);
     expect(navLinks.map((link) => link.getAttribute("href"))).toEqual([
-      "/agent",
       "/data",
       "/statistics",
+      "/agent",
     ]);
-    expect(navLinks[0]).toHaveAttribute("aria-current", "page");
+    expect(navLinks[2]).toHaveAttribute("aria-current", "page");
 
+    expect(await screen.findByText("Sales Revenue Audit")).toBeInTheDocument();
+    expect(screen.getByText(/sales\.csv/i)).toBeInTheDocument();
     expect(screen.getByText(/100 AI Credits/i)).toBeInTheDocument();
     expect(screen.getByText("alice_dev")).toBeInTheDocument();
 

@@ -2,11 +2,13 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createUIMessageStream, createUIMessageStreamResponse } from "ai";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AgentPage from "@/app/(workspace)/agent/page";
 import DataPage from "@/app/(workspace)/data/page";
 import StatisticsPage from "@/app/(workspace)/statistics/page";
 import { WorkspaceProvider } from "@/features/workspace/WorkspaceProvider";
+import { WorkspaceShell } from "@/features/workspace/WorkspaceShell";
 
 const mockPush = vi.fn<(href: string) => void>();
 const mockReplace = vi.fn<(href: string) => void>();
@@ -21,6 +23,22 @@ vi.mock("next/navigation", () => ({
   }),
   useSearchParams: () => mockSearchParams,
   usePathname: () => "/agent",
+}));
+
+vi.mock("next/link", () => ({
+  default: ({
+    href,
+    children,
+    ...rest
+  }: {
+    href: string;
+    children: ReactNode;
+    [key: string]: unknown;
+  }) => (
+    <a href={href} {...rest}>
+      {children}
+    </a>
+  ),
 }));
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -140,7 +158,7 @@ describe("AgentPage (/agent)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders empty state CTA 'Add / Connect Data' and navigates to /data on click", async () => {
+  it("renders empty state with 2x2 starter prompt cards and 'Add / Connect Data' CTA routing to /data", async () => {
     const user = userEvent.setup();
 
     fetchMock.mockImplementation((input) => {
@@ -167,6 +185,15 @@ describe("AgentPage (/agent)", () => {
           }),
         );
       }
+      if (url === "/api/v1/sessions") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { sessions: [] },
+          }),
+        );
+      }
       if (url === "/api/v1/data/datasets") {
         return Promise.resolve(
           jsonResponse({
@@ -185,7 +212,23 @@ describe("AgentPage (/agent)", () => {
       </WorkspaceProvider>,
     );
 
-    const ctaButton = await screen.findByRole("button", {
+    expect(
+      await screen.findByText(/ask anything about your data/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /profile dataset quality/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /find numeric outliers/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /check column correlations/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /clean messy whitespace/i }),
+    ).toBeInTheDocument();
+
+    const ctaButton = screen.getByRole("button", {
       name: /add \/ connect data/i,
     });
     expect(ctaButton).toBeInTheDocument();
@@ -194,12 +237,27 @@ describe("AgentPage (/agent)", () => {
     expect(mockPush).toHaveBeenCalledWith("/data");
   });
 
-  it("streams assistant response with ToolCallChip and refreshes credits on completion", async () => {
+  it("creates and persists a session, streams assistant response with expandable ToolCallChip, and refreshes credits", async () => {
     const user = userEvent.setup();
     let balanceReads = 0;
+    const createdSessionId = "55555555-5555-4555-8555-555555555555";
+    const persistedRoles: string[] = [];
 
-    fetchMock.mockImplementation((input) => {
+    const baseSession = {
+      id: createdSessionId,
+      userId: SAMPLE_USER.id,
+      datasetId: DATASET_1.id,
+      datasetName: DATASET_1.name,
+      title: "New Chat",
+      messageCount: 0,
+      createdAt: "2026-02-01T00:00:00Z",
+      updatedAt: "2026-02-01T00:00:00Z",
+    };
+
+    fetchMock.mockImplementation((input, init) => {
       const url = getRequestUrl(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
       if (url === "/api/v1/auth/me") {
         return Promise.resolve(
           jsonResponse({
@@ -222,6 +280,65 @@ describe("AgentPage (/agent)", () => {
               updatedAt: "2026-02-01T00:00:00Z",
             },
           }),
+        );
+      }
+      if (url === "/api/v1/sessions" && method === "GET") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { sessions: [] },
+          }),
+        );
+      }
+      if (url === "/api/v1/sessions" && method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: true,
+              status: 201,
+              data: baseSession,
+            },
+            201,
+          ),
+        );
+      }
+      if (
+        url === `/api/v1/sessions/${createdSessionId}/messages` &&
+        method === "POST"
+      ) {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsedBody = JSON.parse(rawBody) as {
+          role: "user" | "assistant";
+          content: string;
+          toolCalls?: readonly unknown[];
+        };
+        persistedRoles.push(parsedBody.role);
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: true,
+              status: 201,
+              data: {
+                message: {
+                  id: `msg-${String(persistedRoles.length)}`,
+                  sessionId: createdSessionId,
+                  role: parsedBody.role,
+                  content: parsedBody.content,
+                  toolCalls: parsedBody.toolCalls ?? [],
+                  creditsUsed: null,
+                  createdAt: "2026-02-01T00:01:00Z",
+                },
+                session: {
+                  ...baseSession,
+                  title: "Profile my sales dataset",
+                  messageCount: persistedRoles.length,
+                  updatedAt: "2026-02-01T00:01:00Z",
+                },
+              },
+            },
+            201,
+          ),
         );
       }
       if (url === "/api/v1/data/datasets") {
@@ -262,7 +379,7 @@ describe("AgentPage (/agent)", () => {
         });
         return Promise.resolve(createUIMessageStreamResponse({ stream }));
       }
-      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+      return Promise.reject(new Error(`Unexpected request: ${method} ${url}`));
     });
 
     render(
@@ -282,19 +399,210 @@ describe("AgentPage (/agent)", () => {
         /dataset sales\.csv contains 1,200 verified rows\./i,
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText("get_dataset_profile")).toBeInTheDocument();
+
+    const toolButton = screen.getByRole("button", {
+      name: /inspect get_dataset_profile json output/i,
+    });
+    expect(toolButton).toBeInTheDocument();
+    await user.click(toolButton);
+    expect(await screen.findByText(/"rowCount": 1200/)).toBeInTheDocument();
 
     await waitFor(() => {
       expect(balanceReads).toBeGreaterThanOrEqual(2);
+      expect(persistedRoles).toEqual(["user", "assistant"]);
     });
+  });
+
+  it("switches between persistent sessions in the sidebar and hydrates historical messages with tool JSON", async () => {
+    const user = userEvent.setup();
+    const sessionA = {
+      id: "66666666-6666-4666-8666-666666666666",
+      userId: SAMPLE_USER.id,
+      datasetId: DATASET_1.id,
+      datasetName: DATASET_1.name,
+      title: "Session Alpha",
+      messageCount: 2,
+      createdAt: "2026-02-01T00:00:00Z",
+      updatedAt: "2026-02-01T02:00:00Z",
+    };
+    const sessionB = {
+      id: "77777777-7777-4777-8777-777777777777",
+      userId: SAMPLE_USER.id,
+      datasetId: DATASET_1.id,
+      datasetName: DATASET_1.name,
+      title: "Session Beta",
+      messageCount: 2,
+      createdAt: "2026-02-01T00:00:00Z",
+      updatedAt: "2026-02-01T01:00:00Z",
+    };
+
+    fetchMock.mockImplementation((input) => {
+      const url = getRequestUrl(input);
+      if (url === "/api/v1/auth/me") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { user: SAMPLE_USER },
+          }),
+        );
+      }
+      if (url === "/api/v1/credits/balance") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: {
+              userId: SAMPLE_USER.id,
+              creditsBalance: 98,
+              updatedAt: "2026-02-01T02:00:00Z",
+            },
+          }),
+        );
+      }
+      if (url === "/api/v1/data/datasets") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { datasets: [DATASET_1] },
+          }),
+        );
+      }
+      if (url === "/api/v1/sessions") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { sessions: [sessionA, sessionB] },
+          }),
+        );
+      }
+      if (url === `/api/v1/sessions/${sessionA.id}`) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: {
+              session: sessionA,
+              messages: [
+                {
+                  id: "m-a-1",
+                  sessionId: sessionA.id,
+                  role: "user",
+                  content: "Summarize Alpha",
+                  toolCalls: [],
+                  creditsUsed: null,
+                  createdAt: "2026-02-01T02:00:00Z",
+                },
+                {
+                  id: "m-a-2",
+                  sessionId: sessionA.id,
+                  role: "assistant",
+                  content: "Alpha summary verified.",
+                  toolCalls: [
+                    {
+                      toolName: "profile_dataset",
+                      status: "completed",
+                      summary: "Completed",
+                      outputJson: { rowCount: 1200 },
+                    },
+                  ],
+                  creditsUsed: 2,
+                  createdAt: "2026-02-01T02:00:05Z",
+                },
+              ],
+            },
+          }),
+        );
+      }
+      if (url === `/api/v1/sessions/${sessionB.id}`) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: {
+              session: sessionB,
+              messages: [
+                {
+                  id: "m-b-1",
+                  sessionId: sessionB.id,
+                  role: "user",
+                  content: "Check Beta outliers",
+                  toolCalls: [],
+                  creditsUsed: null,
+                  createdAt: "2026-02-01T01:00:00Z",
+                },
+                {
+                  id: "m-b-2",
+                  sessionId: sessionB.id,
+                  role: "assistant",
+                  content: "Beta detected 3 outliers.",
+                  toolCalls: [
+                    {
+                      toolName: "detect_outliers",
+                      status: "completed",
+                      summary: "Completed",
+                      outputJson: { outlierCount: 3 },
+                    },
+                  ],
+                  creditsUsed: 2,
+                  createdAt: "2026-02-01T01:00:05Z",
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    render(
+      <WorkspaceProvider>
+        <WorkspaceShell>
+          <AgentPage />
+        </WorkspaceShell>
+      </WorkspaceProvider>,
+    );
+
+    expect(
+      await screen.findByText("Alpha summary verified."),
+    ).toBeInTheDocument();
+
+    const sidebarList = screen.getByRole("list", {
+      name: /agent chat sessions/i,
+    });
+    await user.click(within(sidebarList).getByText("Session Beta"));
+
+    expect(
+      await screen.findByText("Beta detected 3 outliers."),
+    ).toBeInTheDocument();
+    const betaToolChip = screen.getByRole("button", {
+      name: /inspect detect_outliers json output/i,
+    });
+    await user.click(betaToolChip);
+    expect(await screen.findByText(/"outlierCount": 3/)).toBeInTheDocument();
   });
 
   it("renders credits AlertBanner and disables Send on 402 INSUFFICIENT_CREDITS", async () => {
     const user = userEvent.setup();
     let balance = 10;
+    const sessionId = "88888888-8888-4888-8888-888888888888";
+    const activeSession = {
+      id: sessionId,
+      userId: SAMPLE_USER.id,
+      datasetId: DATASET_1.id,
+      datasetName: DATASET_1.name,
+      title: "New Chat",
+      messageCount: 0,
+      createdAt: "2026-02-01T00:00:00Z",
+      updatedAt: "2026-02-01T00:00:00Z",
+    };
 
-    fetchMock.mockImplementation((input) => {
+    fetchMock.mockImplementation((input, init) => {
       const url = getRequestUrl(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
       if (url === "/api/v1/auth/me") {
         return Promise.resolve(
           jsonResponse({
@@ -315,6 +623,57 @@ describe("AgentPage (/agent)", () => {
               updatedAt: "2026-02-01T00:00:00Z",
             },
           }),
+        );
+      }
+      if (url === "/api/v1/sessions" && method === "GET") {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            status: 200,
+            data: { sessions: [] },
+          }),
+        );
+      }
+      if (url === "/api/v1/sessions" && method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: true,
+              status: 201,
+              data: activeSession,
+            },
+            201,
+          ),
+        );
+      }
+      if (
+        url === `/api/v1/sessions/${sessionId}/messages` &&
+        method === "POST"
+      ) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: true,
+              status: 201,
+              data: {
+                message: {
+                  id: "m-1",
+                  sessionId,
+                  role: "user",
+                  content: "Check outliers",
+                  toolCalls: [],
+                  creditsUsed: null,
+                  createdAt: "2026-02-01T00:01:00Z",
+                },
+                session: {
+                  ...activeSession,
+                  title: "Check outliers",
+                  messageCount: 1,
+                },
+              },
+            },
+            201,
+          ),
         );
       }
       if (url === "/api/v1/data/datasets") {
@@ -340,7 +699,7 @@ describe("AgentPage (/agent)", () => {
           ),
         );
       }
-      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+      return Promise.reject(new Error(`Unexpected request: ${method} ${url}`));
     });
 
     render(

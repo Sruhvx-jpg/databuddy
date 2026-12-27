@@ -57,6 +57,7 @@ export {
 export {
   SIDEBAR_NAV_ITEMS,
   SidebarNav,
+  type SidebarChatSession,
   type SidebarNavItem,
   type SidebarNavLinkRenderProps,
   type SidebarNavProps,

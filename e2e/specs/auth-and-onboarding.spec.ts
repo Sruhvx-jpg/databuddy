@@ -24,16 +24,16 @@ test.describe("Auth and onboarding (US-1.1, US-1.2, US-2.1, US-2.2, US-7.1)", ()
     await signupViaUi(page, user);
 
     // Verify sidebar has strictly 3 stacked tabs in exact order:
-    // Agent, Upload / Connect, Statistics.
+    // Upload / Connect, Statistics, Agent.
     const sidebarNav = page.getByRole("navigation", {
       name: "Workspace navigation",
     });
     const navLinks = sidebarNav.locator("a");
     await expect(navLinks).toHaveCount(3);
     await expect(navLinks).toHaveText([
-      "Agent",
       "Upload / Connect",
       "Statistics",
+      "Agent",
     ]);
 
     const firstBox = await navLinks.nth(0).boundingBox();

@@ -18,6 +18,7 @@ import {
   StatMetricCard,
   ToolCallChip,
   type DataTableColumn,
+  type SidebarChatSession,
 } from "../src/index.js";
 
 const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
@@ -81,12 +82,16 @@ describe("@databuddy/ui domain composites", () => {
     assertNoGradientInSubtree(container);
   });
 
-  it("SidebarNav renders strictly 3 tabs, active highlight, custom renderLink, and minimal footer", async () => {
+  it("SidebarNav renders strictly 3 tabs in Upload / Connect -> Statistics -> Agent order, custom renderLink, and minimal footer", async () => {
     const user = userEvent.setup();
     const onNavigate = vi.fn();
     const onLogout = vi.fn();
 
-    expect(SIDEBAR_NAV_ITEMS).toHaveLength(3);
+    expect(SIDEBAR_NAV_ITEMS.map((item) => item.label)).toEqual([
+      "Upload / Connect",
+      "Statistics",
+      "Agent",
+    ]);
 
     const { container, rerender } = render(
       <SidebarNav
@@ -100,22 +105,25 @@ describe("@databuddy/ui domain composites", () => {
 
     expect(screen.getByText("Databuddy")).toBeInTheDocument();
     expect(screen.queryByText(/v\d+\.\d+/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("list", { name: "Agent chat sessions" }),
+    ).not.toBeInTheDocument();
 
     const nav = screen.getByRole("navigation", {
       name: "Workspace navigation",
     });
     const links = within(nav).getAllByRole("link");
     expect(links).toHaveLength(3);
-    expect(links[0]).toHaveTextContent("Agent");
-    expect(links[0]).toHaveAttribute("href", "/agent");
-    expect(links[1]).toHaveTextContent("Upload / Connect");
-    expect(links[1]).toHaveAttribute("href", "/data");
-    expect(links[1]).toHaveAttribute("aria-current", "page");
-    expect(links[1]).toHaveAttribute("data-active", "true");
-    expect(links[2]).toHaveTextContent("Statistics");
-    expect(links[2]).toHaveAttribute("href", "/statistics");
+    expect(links[0]).toHaveTextContent("Upload / Connect");
+    expect(links[0]).toHaveAttribute("href", "/data");
+    expect(links[0]).toHaveAttribute("aria-current", "page");
+    expect(links[0]).toHaveAttribute("data-active", "true");
+    expect(links[1]).toHaveTextContent("Statistics");
+    expect(links[1]).toHaveAttribute("href", "/statistics");
+    expect(links[2]).toHaveTextContent("Agent");
+    expect(links[2]).toHaveAttribute("href", "/agent");
 
-    const statsLink = links[2];
+    const statsLink = links[1];
     expect(statsLink).toBeDefined();
     if (statsLink !== undefined) {
       await user.click(statsLink);
@@ -157,6 +165,87 @@ describe("@databuddy/ui domain composites", () => {
     );
     expect(customAgentLink).not.toBeNull();
     expect(customAgentLink).toHaveAttribute("aria-current", "page");
+    assertNoGradientInSubtree(container);
+  });
+
+  it("SidebarNav renders nested chats under Agent, filters chats, and fires select/create/delete callbacks", async () => {
+    const user = userEvent.setup();
+    const onLogout = vi.fn();
+    const onSelectSession = vi.fn();
+    const onCreateSession = vi.fn();
+    const onDeleteSession = vi.fn();
+    const onSessionFilterChange = vi.fn();
+
+    const sessions: readonly SidebarChatSession[] = [
+      {
+        id: "sess-1",
+        title: "Revenue outlier check",
+        subtitle: "orders.csv · 2m ago",
+      },
+      {
+        id: "sess-2",
+        title: "Customer churn cohorts",
+        subtitle: "customers.parquet · 1h ago",
+      },
+    ];
+
+    const { container } = render(
+      <SidebarNav
+        activeTab="agent"
+        credits={42}
+        username="dron"
+        onLogout={onLogout}
+        sessions={sessions}
+        activeSessionId="sess-1"
+        onSelectSession={onSelectSession}
+        onCreateSession={onCreateSession}
+        onDeleteSession={onDeleteSession}
+        onSessionFilterChange={onSessionFilterChange}
+      />,
+    );
+
+    const createButton = screen.getByRole("button", {
+      name: "New chat session",
+    });
+    await user.click(createButton);
+    expect(onCreateSession).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByText("Chats")).toBeInTheDocument();
+    expect(screen.getByText("2")).toBeInTheDocument();
+
+    const sessionList = screen.getByRole("list", {
+      name: "Agent chat sessions",
+    });
+    const items = within(sessionList).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveAttribute("data-active", "true");
+    expect(
+      items[0]?.querySelector('[data-active-indicator="true"]'),
+    ).not.toBeNull();
+
+    await user.click(
+      screen.getByRole("button", { name: /^Customer churn cohorts/i }),
+    );
+    expect(onSelectSession).toHaveBeenCalledWith("sess-2");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Delete session Revenue outlier check",
+      }),
+    );
+    expect(onDeleteSession).toHaveBeenCalledWith("sess-1");
+    expect(onSelectSession).toHaveBeenCalledTimes(1);
+
+    const filterInput = screen.getByLabelText("Filter chat sessions");
+    await user.type(filterInput, "churn");
+    expect(onSessionFilterChange).toHaveBeenLastCalledWith("churn");
+    expect(within(sessionList).getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.getByText("Customer churn cohorts")).toBeInTheDocument();
+    expect(screen.queryByText("Revenue outlier check")).not.toBeInTheDocument();
+
+    await user.clear(filterInput);
+    await user.type(filterInput, "nonexistent");
+    expect(screen.getByText("No matching chats")).toBeInTheDocument();
     assertNoGradientInSubtree(container);
   });
 

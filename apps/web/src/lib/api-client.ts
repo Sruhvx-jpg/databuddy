@@ -2,7 +2,11 @@ import {
   ERROR_STATUS_MAP,
   REQUEST_ID_HEADER,
   type ApiEnvelope,
+  type AppendChatMessageRequest,
+  type AppendChatMessageResponse,
   type AuthSessionResponse,
+  type ChatSessionDetail,
+  type ChatSessionSummary,
   type CleanColumnRequest,
   type CleaningPreviewResponse,
   type CleaningSidecarSummary,
@@ -10,17 +14,21 @@ import {
   type ConnectS3Request,
   type ConnectSqlRequest,
   type CorrelationMatrix,
+  type CreateChatSessionRequest,
   type CreditBalance,
   type CreditLedgerEntry,
   type DataConnectionSummary,
   type DatasetProfile,
   type DatasetSummary,
+  type DeleteChatSessionResponse,
   type ErrorCode,
   type ExportDatasetResponse,
+  type ListChatSessionsResponse,
   type LoginRequest,
   type OutlierSummary,
   type RevertCleaningRequest,
   type SignupRequest,
+  type UpdateChatSessionRequest,
 } from "@databuddy/contracts";
 
 const API_V1_BASE = "/api/v1";
@@ -572,6 +580,88 @@ export function revertCleaning(
   });
 }
 
+// --- Chat Sessions ---
+
+export async function listSessions(
+  signal?: AbortSignal,
+): Promise<readonly ChatSessionSummary[]> {
+  const response = await requestJson<ListChatSessionsResponse>(
+    `${API_V1_BASE}/sessions`,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+  return response.sessions;
+}
+
+export function createSession(
+  input: CreateChatSessionRequest = {},
+  signal?: AbortSignal,
+): Promise<ChatSessionSummary> {
+  return requestJson<ChatSessionSummary>(`${API_V1_BASE}/sessions`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal,
+  });
+}
+
+export function getSession(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<ChatSessionDetail> {
+  return requestJson<ChatSessionDetail>(
+    `${API_V1_BASE}/sessions/${encodeSegment(sessionId)}`,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
+export function updateSession(
+  sessionId: string,
+  input: UpdateChatSessionRequest,
+  signal?: AbortSignal,
+): Promise<ChatSessionSummary> {
+  return requestJson<ChatSessionSummary>(
+    `${API_V1_BASE}/sessions/${encodeSegment(sessionId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+      signal,
+    },
+  );
+}
+
+export function deleteSession(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<DeleteChatSessionResponse> {
+  return requestJson<DeleteChatSessionResponse>(
+    `${API_V1_BASE}/sessions/${encodeSegment(sessionId)}`,
+    {
+      method: "DELETE",
+      signal,
+    },
+  );
+}
+
+export function appendSessionMessage(
+  sessionId: string,
+  input: AppendChatMessageRequest,
+  signal?: AbortSignal,
+): Promise<AppendChatMessageResponse> {
+  return requestJson<AppendChatMessageResponse>(
+    `${API_V1_BASE}/sessions/${encodeSegment(sessionId)}/messages`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal,
+    },
+  );
+}
+
 export const apiClient = {
   signup,
   login,
@@ -597,4 +687,10 @@ export const apiClient = {
   listSidecars,
   getCleaningPreview,
   revertCleaning,
+  listSessions,
+  createSession,
+  getSession,
+  updateSession,
+  deleteSession,
+  appendSessionMessage,
 } as const;

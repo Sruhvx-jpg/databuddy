@@ -1499,3 +1499,252 @@ async fn mcp_streamable_http_full_flow_audit_and_rest_parity() -> TestResult {
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn chat_sessions_crud_messages_autotitle_dataset_linking_and_cascade() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "sessions.flow@gmail.com",
+                "username": "sessions_flow",
+                "password": "SessionPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    // Upload a dataset to link with the session
+    let boundary = "----SessionDatasetBoundary01";
+    let multipart_body = build_multipart_upload(
+        boundary,
+        Some("Quarterly Metrics"),
+        "metrics.csv",
+        b"quarter,rev\nQ1,100\nQ2,150\n",
+    );
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(multipart_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_body: Value = actix_test::read_body_json(upload_resp).await;
+    let dataset_id = upload_body["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+
+    // 1. Initial GET /api/v1/sessions -> empty
+    let list0_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list0_resp.status(), StatusCode::OK);
+    let list0_body: Value = actix_test::read_body_json(list0_resp).await;
+    assert_eq!(list0_body["data"]["sessions"], json!([]));
+
+    // 2. POST /api/v1/sessions with empty payload -> defaults to "New Chat"
+    let create_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let create_body: Value = actix_test::read_body_json(create_resp).await;
+    let session_id = create_body["data"]["id"]
+        .as_str()
+        .ok_or("missing session id")?
+        .to_owned();
+    assert_eq!(create_body["data"]["title"], json!("New Chat"));
+    assert_eq!(create_body["data"]["datasetId"], json!(null));
+    assert_eq!(create_body["data"]["datasetName"], json!(null));
+    assert_eq!(create_body["data"]["messageCount"], json!(0));
+
+    // 3. POST /api/v1/sessions/{id}/messages (user + autoTitle: true) -> truncates cleanly to <= 60 chars
+    let long_prompt = "   Analyze quarterly revenue growth trends across all regions and highlight outliers in Q2   ";
+    let user_msg_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/sessions/{session_id}/messages"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "role": "user",
+                "content": long_prompt,
+                "autoTitle": true
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(user_msg_resp.status(), StatusCode::CREATED);
+    let user_msg_body: Value = actix_test::read_body_json(user_msg_resp).await;
+    assert_eq!(user_msg_body["data"]["message"]["role"], json!("user"));
+    assert_eq!(user_msg_body["data"]["session"]["messageCount"], json!(1));
+    let auto_title = user_msg_body["data"]["session"]["title"]
+        .as_str()
+        .ok_or("missing auto-titled session title")?;
+    assert_eq!(
+        auto_title,
+        "Analyze quarterly revenue growth trends across all regions a"
+    );
+    assert!(auto_title.chars().count() <= 60);
+
+    // 4. POST /api/v1/sessions/{id}/messages (assistant + toolCalls + creditsUsed)
+    let assistant_msg_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/sessions/{session_id}/messages"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "role": "assistant",
+                "content": "Q2 revenue grew 50% over Q1.",
+                "toolCalls": [
+                    {
+                        "toolName": "dataset_summary",
+                        "status": "completed",
+                        "summary": "2 rows, 2 columns",
+                        "outputJson": { "rowCount": 2 }
+                    }
+                ],
+                "creditsUsed": 2
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(assistant_msg_resp.status(), StatusCode::CREATED);
+    let assistant_msg_body: Value = actix_test::read_body_json(assistant_msg_resp).await;
+    assert_eq!(
+        assistant_msg_body["data"]["message"]["creditsUsed"],
+        json!(2)
+    );
+    assert_eq!(
+        assistant_msg_body["data"]["message"]["toolCalls"][0]["toolName"],
+        json!("dataset_summary")
+    );
+    assert_eq!(
+        assistant_msg_body["data"]["session"]["messageCount"],
+        json!(2)
+    );
+
+    // 5. PATCH /api/v1/sessions/{id}: link dataset, then rename (keeping dataset), then unlink (datasetId: null)
+    let link_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::patch()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({ "datasetId": dataset_id }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(link_resp.status(), StatusCode::OK);
+    let link_body: Value = actix_test::read_body_json(link_resp).await;
+    assert_eq!(link_body["data"]["datasetId"], json!(dataset_id));
+    assert_eq!(link_body["data"]["datasetName"], json!("Quarterly Metrics"));
+    assert_eq!(link_body["data"]["title"], json!(auto_title));
+
+    let rename_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::patch()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({ "title": "Q2 Revenue Review" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rename_resp.status(), StatusCode::OK);
+    let rename_body: Value = actix_test::read_body_json(rename_resp).await;
+    assert_eq!(rename_body["data"]["title"], json!("Q2 Revenue Review"));
+    assert_eq!(rename_body["data"]["datasetId"], json!(dataset_id));
+
+    let unlink_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::patch()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({ "datasetId": null }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(unlink_resp.status(), StatusCode::OK);
+    let unlink_body: Value = actix_test::read_body_json(unlink_resp).await;
+    assert_eq!(unlink_body["data"]["title"], json!("Q2 Revenue Review"));
+    assert_eq!(unlink_body["data"]["datasetId"], json!(null));
+    assert_eq!(unlink_body["data"]["datasetName"], json!(null));
+
+    // 6. GET /api/v1/sessions/{id} returns full session + ordered messages
+    let detail_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_body: Value = actix_test::read_body_json(detail_resp).await;
+    assert_eq!(
+        detail_body["data"]["session"]["title"],
+        json!("Q2 Revenue Review")
+    );
+    let msgs = detail_body["data"]["messages"]
+        .as_array()
+        .ok_or("missing messages array")?;
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], json!("user"));
+    assert_eq!(msgs[1]["role"], json!("assistant"));
+    assert_eq!(msgs[1]["toolCalls"][0]["outputJson"]["rowCount"], json!(2));
+
+    // 7. DELETE /api/v1/sessions/{id} -> 200 OK, subsequent GET -> 404, messages cascaded
+    let del_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_body: Value = actix_test::read_body_json(del_resp).await;
+    assert_eq!(del_body["data"]["deleted"], json!(true));
+    assert_eq!(del_body["data"]["sessionId"], json!(session_id));
+
+    let after_del_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{session_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(after_del_resp.status(), StatusCode::NOT_FOUND);
+
+    let msg_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?1")
+            .bind(&session_id)
+            .fetch_one(env.db.pool())
+            .await?;
+    assert_eq!(msg_count, 0);
+
+    Ok(())
+}

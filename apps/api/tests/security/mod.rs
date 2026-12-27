@@ -1211,3 +1211,218 @@ async fn mcp_rejects_unauthenticated_tampered_expired_jwt_and_disallowed_tools()
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn cross_tenant_idor_and_origin_protection_on_chat_sessions() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // 1. Unauthenticated GET /api/v1/sessions -> 401 UNAUTHORIZED
+    let unauth_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri("/api/v1/sessions")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Signup User A
+    let signup_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "sess.a@gmail.com",
+                "username": "sess_a",
+                "password": "SessPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_a.status(), StatusCode::CREATED);
+    let (cookie_a, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_a)?)?;
+
+    // Signup User B
+    let signup_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "sess.b@gmail.com",
+                "username": "sess_b",
+                "password": "SessPassword456"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_b.status(), StatusCode::CREATED);
+    let (cookie_b, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_b)?)?;
+
+    // User B uploads a dataset and creates a session linked to it
+    let boundary = "----SessionIdorBoundary01";
+    let body = build_multipart_upload(boundary, Some("Private B"), "priv.csv", b"x,y\n1,2\n");
+    let upload_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_b.status(), StatusCode::CREATED);
+    let upload_b_json: Value = actix_test::read_body_json(upload_b).await;
+    let ds_b_id = upload_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing User B dataset id")?
+        .to_owned();
+
+    let sess_b_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .set_json(json!({ "title": "B Secret Chat", "datasetId": ds_b_id }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sess_b_resp.status(), StatusCode::CREATED);
+    let sess_b_json: Value = actix_test::read_body_json(sess_b_resp).await;
+    let sess_b_id = sess_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing User B session id")?
+        .to_owned();
+
+    let msg_b_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}/messages"))
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .set_json(json!({ "role": "user", "content": "Confidential query" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(msg_b_resp.status(), StatusCode::CREATED);
+
+    // 2. Untrusted Origin on mutating session endpoint -> 403 FORBIDDEN
+    let bad_origin_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .insert_header((header::ORIGIN, "https://evil.attacker.example"))
+            .set_json(json!({ "title": "CSRF" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_origin_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. User A CANNOT GET, PATCH, DELETE, or POST messages to User B's session -> 404 NOT_FOUND
+    let get_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_idor.status(), StatusCode::NOT_FOUND);
+
+    let patch_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::patch()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({ "title": "Hijacked" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(patch_idor.status(), StatusCode::NOT_FOUND);
+
+    let del_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::delete()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_idor.status(), StatusCode::NOT_FOUND);
+
+    let post_msg_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}/messages"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({ "role": "user", "content": "Injected prompt" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(post_msg_idor.status(), StatusCode::NOT_FOUND);
+
+    // 4. User A CANNOT create a session linked to User B's datasetId -> 404 NOT_FOUND
+    let create_ds_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({ "title": "Stolen Link", "datasetId": ds_b_id }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_ds_idor.status(), StatusCode::NOT_FOUND);
+
+    // 5. User A creates their own session and CANNOT PATCH it to link User B's datasetId -> 404 NOT_FOUND
+    let sess_a_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/sessions")
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({ "title": "A Chat" }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(sess_a_resp.status(), StatusCode::CREATED);
+    let sess_a_json: Value = actix_test::read_body_json(sess_a_resp).await;
+    let sess_a_id = sess_a_json["data"]["id"]
+        .as_str()
+        .ok_or("missing User A session id")?;
+
+    let patch_ds_idor = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::patch()
+            .uri(&format!("/api/v1/sessions/{sess_a_id}"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .set_json(json!({ "datasetId": ds_b_id }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(patch_ds_idor.status(), StatusCode::NOT_FOUND);
+
+    // 6. User B's session and single message remain intact
+    let verify_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{sess_b_id}"))
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(verify_b.status(), StatusCode::OK);
+    let verify_b_json: Value = actix_test::read_body_json(verify_b).await;
+    assert_eq!(
+        verify_b_json["data"]["session"]["title"],
+        json!("B Secret Chat")
+    );
+    assert_eq!(
+        verify_b_json["data"]["messages"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    Ok(())
+}
