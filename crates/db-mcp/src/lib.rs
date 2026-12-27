@@ -64,6 +64,7 @@ mod tests {
     use std::sync::Arc;
 
     use db_crypto::JwtService;
+    use db_data_ops::DataOpsEngine;
     use db_db::{Database, STARTER_AI_CREDITS};
     use db_stats::DataFusionStatsEngine;
     use db_storage::ObjectStoreBackend;
@@ -88,6 +89,7 @@ mod tests {
             let db = Database::connect(&url).await?;
             let storage = Arc::new(ObjectStoreBackend::in_memory());
             let stats = Arc::new(DataFusionStatsEngine::new(64 * 1024 * 1024, 10_000));
+            let data_ops = Arc::new(DataOpsEngine::new(10_000));
             let jwt = Arc::new(JwtService::new(
                 b"unit-test-mcp-jwt-secret-key-32bytes!".to_vec(),
             )?);
@@ -95,7 +97,14 @@ mod tests {
                 db.clone(),
                 Arc::clone(&storage),
             ));
-            let server = McpServer::new(db.clone(), storage, stats, Arc::clone(&jwt), provider);
+            let server = McpServer::new(
+                db.clone(),
+                storage,
+                stats,
+                data_ops,
+                Arc::clone(&jwt),
+                provider,
+            );
             Ok(Self {
                 _dir: dir,
                 db,

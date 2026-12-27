@@ -17,9 +17,11 @@ bytes = "1.12.2"
 cookie = "0.18"
 db-config = { path = "../../crates/db-config" }
 db-crypto = { path = "../../crates/db-crypto" }
+db-data-ops = { path = "../../crates/db-data-ops" }
+db-dataset = { path = "../../crates/db-dataset" }
 db-db = { path = "../../crates/db-db" }
-db-res-err-msg = { path = "../../crates/db-res-err-msg" }
 db-mcp = { path = "../../crates/db-mcp" }
+db-res-err-msg = { path = "../../crates/db-res-err-msg" }
 db-stats = { path = "../../crates/db-stats" }
 db-storage = { path = "../../crates/db-storage" }
 db-telemetry = { path = "../../crates/db-telemetry" }

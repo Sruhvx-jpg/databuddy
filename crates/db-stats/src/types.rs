@@ -1,15 +1,16 @@
-use arrow::datatypes::DataType;
 use async_trait::async_trait;
+use db_dataset::DatasetError;
+pub use db_dataset::{ActiveSidecar, ColumnTypeCategory, categorize_arrow_type};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Frozen DataFusion statistics & sidecar cleaning error boundary.
+/// Frozen DataFusion statistics error boundary.
 #[derive(Debug, Error)]
 pub enum StatsError {
     #[error("column `{0}` does not exist in dataset schema")]
     UnknownColumn(String),
-    #[error("invalid cleaning operation: {0}")]
+    #[error("invalid statistics operation: {0}")]
     InvalidOperation(String),
     #[error("query execution timed out")]
     Timeout,
@@ -17,46 +18,14 @@ pub enum StatsError {
     Engine(String),
 }
 
-/// Column type category aligned with `@databuddy/contracts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnTypeCategory {
-    Numeric,
-    String,
-    Boolean,
-    Temporal,
-    Other,
-}
-
-/// Maps an Arrow runtime `DataType` into a high-level `ColumnTypeCategory`.
-#[must_use]
-pub fn categorize_arrow_type(data_type: &DataType) -> ColumnTypeCategory {
-    match data_type {
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64
-        | DataType::Float16
-        | DataType::Float32
-        | DataType::Float64
-        | DataType::Decimal32(_, _)
-        | DataType::Decimal64(_, _)
-        | DataType::Decimal128(_, _)
-        | DataType::Decimal256(_, _) => ColumnTypeCategory::Numeric,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => ColumnTypeCategory::String,
-        DataType::Boolean => ColumnTypeCategory::Boolean,
-        DataType::Date32
-        | DataType::Date64
-        | DataType::Time32(_)
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_)
-        | DataType::Interval(_) => ColumnTypeCategory::Temporal,
-        _ => ColumnTypeCategory::Other,
+impl From<DatasetError> for StatsError {
+    fn from(err: DatasetError) -> Self {
+        match err {
+            DatasetError::UnknownColumn(col) => Self::UnknownColumn(col),
+            DatasetError::InvalidOperation(msg) => Self::InvalidOperation(msg),
+            DatasetError::Timeout => Self::Timeout,
+            DatasetError::Engine(msg) => Self::Engine(msg),
+        }
     }
 }
 
@@ -166,89 +135,7 @@ pub struct DuplicateSummary {
     pub sample_row_ids: Vec<u64>,
 }
 
-/// Non-destructive single-column cleaning operations (US-5.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "transform", rename_all = "snake_case")]
-pub enum CleaningOperation {
-    TrimWhitespace,
-    ToLowercase,
-    ToUppercase,
-    FillNullConstant {
-        #[serde(rename = "fillValue", alias = "fill_value")]
-        fill_value: String,
-    },
-    FillNullMean,
-    FillNullMedian,
-    DropNullRows,
-    CastType {
-        #[serde(rename = "castTarget", alias = "cast_target")]
-        cast_target: String,
-    },
-    FlagDuplicates,
-    RemoveDuplicates,
-}
-
-impl CleaningOperation {
-    /// Returns the canonical snake_case transform identifier matching `@databuddy/contracts`.
-    #[must_use]
-    pub fn transform_name(&self) -> &'static str {
-        match self {
-            Self::TrimWhitespace => "trim_whitespace",
-            Self::ToLowercase => "to_lowercase",
-            Self::ToUppercase => "to_uppercase",
-            Self::FillNullConstant { .. } => "fill_null_constant",
-            Self::FillNullMean => "fill_null_mean",
-            Self::FillNullMedian => "fill_null_median",
-            Self::DropNullRows => "drop_null_rows",
-            Self::CastType { .. } => "cast_type",
-            Self::FlagDuplicates => "flag_duplicates",
-            Self::RemoveDuplicates => "remove_duplicates",
-        }
-    }
-}
-
-/// Row-level diff entry comparing a raw base value against a cleaned sidecar value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CleaningDiffRow {
-    pub row_id: u64,
-    pub raw_value: Option<String>,
-    pub cleaned_value: Option<String>,
-    pub changed: bool,
-}
-
-/// Preview response comparing raw base Parquet column values against an active cleaning sidecar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CleaningPreview {
-    pub dataset_id: Uuid,
-    pub column_name: String,
-    pub sidecar_id: Uuid,
-    pub transform: String,
-    pub changed_row_count: u64,
-    pub total_rows_sampled: usize,
-    pub rows: Vec<CleaningDiffRow>,
-}
-
-/// Result of executing a non-destructive single-column cleaning operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CleaningOutcome {
-    pub sidecar_parquet_bytes: Vec<u8>,
-    pub changed_row_count: u64,
-    pub total_rows_sampled: usize,
-    pub preview_rows: Vec<CleaningDiffRow>,
-}
-
-/// Active 1-column sidecar descriptor overlaid onto a base Parquet dataset at query time.
-#[derive(Debug, Clone)]
-pub struct ActiveSidecar {
-    pub original_column: String,
-    pub clean_column: String,
-    pub parquet_bytes: Vec<u8>,
-}
-
-/// Single Source of Truth statistics & sidecar cleaning engine trait shared by REST and MCP.
+/// Single Source of Truth statistics engine trait shared by REST and MCP.
 #[async_trait]
 pub trait StatsEngine: Send + Sync {
     async fn profile_dataset(

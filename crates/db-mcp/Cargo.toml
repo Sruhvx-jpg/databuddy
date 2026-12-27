@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 actix-web = { version = "4.25.0", default-features = false, features = ["macros"] }
 db-crypto = { version = "0.1.0", path = "../db-crypto" }
+db-data-ops = { version = "0.1.0", path = "../db-data-ops" }
+db-dataset = { version = "0.1.0", path = "../db-dataset" }
 db-db = { version = "0.1.0", path = "../db-db" }
 db-stats = { version = "0.1.0", path = "../db-stats" }
 db-storage = { version = "0.1.0", path = "../db-storage" }

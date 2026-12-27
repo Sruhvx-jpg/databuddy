@@ -7,21 +7,20 @@ use async_trait::async_trait;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use db_dataset::{infer_sidecar_from_bytes, load_effective_dataset};
 use db_storage::DatasetObjectStore;
 use uuid::Uuid;
 
-use crate::cleaning::{apply_cleaning_operation, compute_sidecar_diff};
-use crate::loader::{infer_sidecar_from_bytes, load_effective_dataset};
 use crate::stats::{
     compute_column_statistics, compute_correlation_matrix, compute_duplicates, compute_outliers,
     compute_profile,
 };
 use crate::types::{
-    ActiveSidecar, CleaningOperation, CleaningOutcome, CleaningPreview, ColumnStatistics,
-    CorrelationMatrix, DatasetProfile, DuplicateSummary, OutlierSummary, StatsEngine, StatsError,
+    ActiveSidecar, ColumnStatistics, CorrelationMatrix, DatasetProfile, DuplicateSummary,
+    OutlierSummary, StatsEngine, StatsError,
 };
 
-/// Bounded Apache DataFusion 56.0 statistics and non-destructive sidecar cleaning engine.
+/// Bounded Apache DataFusion 56.0 statistics engine.
 ///
 /// Every query runs inside a fresh `SessionContext` bounded by a `GreedyMemoryPool` and
 /// `tokio::time::timeout`, using strictly typed DataFrame / `Expr` APIs (zero raw SQL).
@@ -153,49 +152,6 @@ impl DataFusionStatsEngine {
             let dataset = load_effective_dataset(base_bytes, sidecars)?;
             let ctx = self.build_session_context()?;
             compute_duplicates(&ctx, dataset_id, &dataset, column_name).await
-        })
-        .await
-    }
-
-    /// Executes a non-destructive single-column cleaning operation and produces compact 2-column
-    /// sidecar Parquet bytes `(__row_id, <column_name>_clean)` plus a diff preview.
-    pub async fn clean_column(
-        &self,
-        base_bytes: &[u8],
-        sidecars: &[ActiveSidecar],
-        column_name: &str,
-        op: &CleaningOperation,
-    ) -> Result<CleaningOutcome, StatsError> {
-        self.run_bounded(async {
-            let dataset = load_effective_dataset(base_bytes, sidecars)?;
-            apply_cleaning_operation(&dataset, column_name, op)
-        })
-        .await
-    }
-
-    /// Compares raw base Parquet column values against a cleaning sidecar aligned by `__row_id`
-    /// (synthesizing deterministic scan-order `0..N` for external Parquet without `__row_id`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn preview_sidecar_diff(
-        &self,
-        dataset_id: Uuid,
-        base_bytes: &[u8],
-        column_name: &str,
-        sidecar_id: Uuid,
-        transform: &str,
-        sidecar_bytes: &[u8],
-        limit: usize,
-    ) -> Result<CleaningPreview, StatsError> {
-        self.run_bounded(async {
-            compute_sidecar_diff(
-                dataset_id,
-                base_bytes,
-                column_name,
-                sidecar_id,
-                transform,
-                sidecar_bytes,
-                limit,
-            )
         })
         .await
     }

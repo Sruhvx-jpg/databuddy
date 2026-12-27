@@ -1,17 +1,14 @@
 #![forbid(unsafe_code)]
 
-pub mod cleaning;
 pub mod engine;
-pub mod loader;
 pub mod stats;
 pub mod types;
 
 pub use engine::{DataFusionStatsEngine, ObjectStoreStatsEngine};
 pub use types::{
-    ActiveSidecar, CleaningDiffRow, CleaningOperation, CleaningOutcome, CleaningPreview,
-    ColumnStatistics, ColumnTypeCategory, CorrelationMatrix, CorrelationPair, DatasetProfile,
-    DuplicateSummary, NumericColumnStats, OutlierSummary, SchemaField, StatsEngine, StatsError,
-    TopValueEntry, categorize_arrow_type,
+    ActiveSidecar, ColumnStatistics, ColumnTypeCategory, CorrelationMatrix, CorrelationPair,
+    DatasetProfile, DuplicateSummary, NumericColumnStats, OutlierSummary, SchemaField, StatsEngine,
+    StatsError, TopValueEntry, categorize_arrow_type,
 };
 
 #[cfg(test)]
@@ -22,9 +19,10 @@ mod tests {
     use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
+    use db_data_ops::{CleaningOperation, DataOpsEngine};
     use db_storage::{
         DatasetObjectStore, ObjectStoreBackend, base_parquet_key, csv_bytes_to_parquet,
-        sidecar_parquet_key,
+        sidecar_parquet_key, write_column_sidecar,
     };
     use parquet::arrow::ArrowWriter;
     use uuid::Uuid;
@@ -57,32 +55,6 @@ mod tests {
         writer.write(&batch)?;
         writer.close()?;
         Ok(buf)
-    }
-
-    #[test]
-    fn cleaning_operation_serializes_with_tagged_transform() -> TestResult {
-        let op = CleaningOperation::TrimWhitespace;
-        let json = serde_json::to_string(&op)?;
-        assert_eq!(json, r#"{"transform":"trim_whitespace"}"#);
-
-        let fill_op = CleaningOperation::FillNullConstant {
-            fill_value: "N/A".to_owned(),
-        };
-        let fill_json = serde_json::to_string(&fill_op)?;
-        assert_eq!(
-            fill_json,
-            r#"{"transform":"fill_null_constant","fillValue":"N/A"}"#
-        );
-
-        let cast_op = CleaningOperation::CastType {
-            cast_target: "float64".to_owned(),
-        };
-        let cast_json = serde_json::to_string(&cast_op)?;
-        assert_eq!(
-            cast_json,
-            r#"{"transform":"cast_type","castTarget":"float64"}"#
-        );
-        Ok(())
     }
 
     #[tokio::test]
@@ -203,48 +175,16 @@ mod tests {
         assert_eq!(profile.duplicate_row_count, 1);
         assert!((profile.overall_missing_percent - 25.0).abs() <= EPS);
 
-        // Clean `email` with TrimWhitespace and preview diff against base.
-        let outcome = engine
-            .clean_column(
-                &base_bytes,
-                &[],
-                "email",
-                &CleaningOperation::TrimWhitespace,
-            )
-            .await?;
-        assert_eq!(outcome.changed_row_count, 1);
-        assert_eq!(outcome.total_rows_sampled, 4);
-        assert_eq!(outcome.preview_rows[0].row_id, 0);
-        assert_eq!(
-            outcome.preview_rows[0].raw_value.as_deref(),
-            Some("  ALICE@EXAMPLE.COM ")
-        );
-        assert_eq!(
-            outcome.preview_rows[0].cleaned_value.as_deref(),
-            Some("ALICE@EXAMPLE.COM")
-        );
-        assert!(outcome.preview_rows[0].changed);
-        assert!(!outcome.preview_rows[1].changed);
-
-        let preview = engine
-            .preview_sidecar_diff(
-                dataset_id,
-                &base_bytes,
-                "email",
-                sidecar_id,
-                "trim_whitespace",
-                &outcome.sidecar_parquet_bytes,
-                50,
-            )
-            .await?;
-        assert_eq!(preview.changed_row_count, 1);
-        assert_eq!(preview.rows, outcome.preview_rows);
-
-        // Store sidecar and verify `ObjectStoreStatsEngine` (`StatsEngine` trait) overlays it.
+        // Store a 1-column sidecar and verify `ObjectStoreStatsEngine` (`StatsEngine` trait) overlays it.
+        let clean_emails: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("ALICE@EXAMPLE.COM"),
+            Some("bob@example.com"),
+            None,
+            Some("bob@example.com"),
+        ]));
+        let sidecar_bytes = write_column_sidecar(vec![0, 1, 2, 3], "email_clean", clean_emails)?;
         let sc_key = sidecar_parquet_key(user_id, dataset_id, sidecar_id);
-        let _ = store
-            .put_bytes(&sc_key, outcome.sidecar_parquet_bytes)
-            .await?;
+        let _ = store.put_bytes(&sc_key, sidecar_bytes).await?;
 
         let os_engine = ObjectStoreStatsEngine::new(engine.clone(), Arc::new(store.clone()));
         let overlaid_profile = os_engine
@@ -266,8 +206,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_ten_cleaning_operations_and_sidecar_overlay_stats() -> TestResult {
-        let engine = DataFusionStatsEngine::new(64 * 1024 * 1024, 5_000);
+    async fn sidecar_overlay_statistics_reflect_cleaned_values_and_row_filtering() -> TestResult {
+        let stats_engine = DataFusionStatsEngine::new(64 * 1024 * 1024, 5_000);
+        let ops_engine = DataOpsEngine::new(5_000);
         let dataset_id = Uuid::new_v4();
 
         let schema = Arc::new(Schema::new(vec![
@@ -290,125 +231,53 @@ mod tests {
         ]));
         let base_bytes = write_parquet_without_row_id(schema, vec![names, scores, raw_nums])?;
 
-        // 1. TrimWhitespace
-        let trim_out = engine
+        // Overlaid trimmed string column.
+        let trim_out = ops_engine
             .clean_column(&base_bytes, &[], "name", &CleaningOperation::TrimWhitespace)
             .await?;
-        assert_eq!(trim_out.changed_row_count, 2);
         let trim_sc = ActiveSidecar {
             original_column: "name".to_owned(),
             clean_column: "name_clean".to_owned(),
             parquet_bytes: trim_out.sidecar_parquet_bytes,
         };
-        let trimmed_stats = engine
+        let trimmed_stats = stats_engine
             .column_statistics(dataset_id, &base_bytes, &[trim_sc], "name", 5)
             .await?;
         assert_eq!(trimmed_stats.top_values[0].value, "Alice");
         assert_eq!(trimmed_stats.top_values[0].count, 2);
 
-        // 2. ToLowercase
-        let lower_out = engine
-            .clean_column(&base_bytes, &[], "name", &CleaningOperation::ToLowercase)
-            .await?;
-        assert_eq!(lower_out.changed_row_count, 2);
-        assert_eq!(
-            lower_out.preview_rows[0].cleaned_value.as_deref(),
-            Some("  alice ")
-        );
-
-        // 3. ToUppercase
-        let upper_out = engine
-            .clean_column(&base_bytes, &[], "name", &CleaningOperation::ToUppercase)
-            .await?;
-        assert_eq!(upper_out.changed_row_count, 3);
-        assert_eq!(
-            upper_out.preview_rows[1].cleaned_value.as_deref(),
-            Some("BOB")
-        );
-
-        // 4. FillNullConstant
-        let fill_const_out = engine
-            .clean_column(
-                &base_bytes,
-                &[],
-                "score",
-                &CleaningOperation::FillNullConstant {
-                    fill_value: "0".to_owned(),
-                },
-            )
-            .await?;
-        assert_eq!(fill_const_out.changed_row_count, 1);
-        let fill_const_sc = ActiveSidecar {
-            original_column: "score".to_owned(),
-            clean_column: "score_clean".to_owned(),
-            parquet_bytes: fill_const_out.sidecar_parquet_bytes,
-        };
-        let fill_const_stats = engine
-            .column_statistics(dataset_id, &base_bytes, &[fill_const_sc], "score", 5)
-            .await?;
-        assert_eq!(fill_const_stats.null_count, 0);
-
-        // 5. FillNullMean (mean of [10, 20, 60] = 30.0)
-        let fill_mean_out = engine
+        // Overlaid mean-imputed numeric column.
+        let fill_mean_out = ops_engine
             .clean_column(&base_bytes, &[], "score", &CleaningOperation::FillNullMean)
             .await?;
-        assert_eq!(fill_mean_out.changed_row_count, 1);
         let fill_mean_sc = ActiveSidecar {
             original_column: "score".to_owned(),
             clean_column: "score_clean".to_owned(),
             parquet_bytes: fill_mean_out.sidecar_parquet_bytes,
         };
-        let mean_stats = engine
+        let mean_stats = stats_engine
             .column_statistics(dataset_id, &base_bytes, &[fill_mean_sc], "score", 5)
             .await?;
         assert_eq!(mean_stats.null_count, 0);
         assert_close(mean_stats.numeric.and_then(|n| n.mean), 30.0, "filled mean");
 
-        // 6. FillNullMedian (median of [10, 20, 60] = 20.0)
-        let fill_median_out = engine
-            .clean_column(
-                &base_bytes,
-                &[],
-                "score",
-                &CleaningOperation::FillNullMedian,
-            )
-            .await?;
-        assert_eq!(fill_median_out.changed_row_count, 1);
-        let fill_median_sc = ActiveSidecar {
-            original_column: "score".to_owned(),
-            clean_column: "score_clean".to_owned(),
-            parquet_bytes: fill_median_out.sidecar_parquet_bytes,
-        };
-        let median_stats = engine
-            .column_statistics(dataset_id, &base_bytes, &[fill_median_sc], "score", 5)
-            .await?;
-        assert_eq!(median_stats.null_count, 0);
-        // [10, 20, 60, 20] -> mean = 27.5
-        assert_close(
-            median_stats.numeric.and_then(|n| n.mean),
-            27.5,
-            "filled median mean",
-        );
-
-        // 7. DropNullRows (row 3 is NULL -> dropped; 3 rows remain)
-        let drop_null_out = engine
+        // Overlaid DropNullRows sidecar filters effective row count.
+        let drop_null_out = ops_engine
             .clean_column(&base_bytes, &[], "score", &CleaningOperation::DropNullRows)
             .await?;
-        assert_eq!(drop_null_out.changed_row_count, 1);
-        assert!(drop_null_out.preview_rows[3].changed);
         let drop_null_sc = ActiveSidecar {
             original_column: "score".to_owned(),
             clean_column: "score_clean".to_owned(),
             parquet_bytes: drop_null_out.sidecar_parquet_bytes,
         };
-        let dropped_stats = engine
+        let dropped_stats = stats_engine
             .column_statistics(dataset_id, &base_bytes, &[drop_null_sc], "score", 5)
             .await?;
         assert_eq!(dropped_stats.total_count, 3);
         assert_eq!(dropped_stats.null_count, 0);
 
-        // 8. CastType (`raw_num` Utf8 -> Int64, safe cast turns "bad" into NULL)
-        let cast_out = engine
+        // Overlaid CastType updates column category & numeric stats.
+        let cast_out = ops_engine
             .clean_column(
                 &base_bytes,
                 &[],
@@ -418,43 +287,34 @@ mod tests {
                 },
             )
             .await?;
-        assert_eq!(cast_out.changed_row_count, 1);
         let cast_sc = ActiveSidecar {
             original_column: "raw_num".to_owned(),
             clean_column: "raw_num_clean".to_owned(),
             parquet_bytes: cast_out.sidecar_parquet_bytes,
         };
-        let cast_stats = engine
+        let cast_stats = stats_engine
             .column_statistics(dataset_id, &base_bytes, &[cast_sc], "raw_num", 5)
             .await?;
         assert_eq!(cast_stats.category, ColumnTypeCategory::Numeric);
         assert_eq!(cast_stats.null_count, 1);
         assert_close(cast_stats.numeric.and_then(|n| n.max), 400.0, "cast max");
 
-        // 9. FlagDuplicates (`name` has duplicate "  Alice " at row 2)
-        let flag_dup_out = engine
+        // Overlaid FlagDuplicates updates category to Boolean.
+        let flag_dup_out = ops_engine
             .clean_column(&base_bytes, &[], "name", &CleaningOperation::FlagDuplicates)
             .await?;
-        assert_eq!(
-            flag_dup_out.preview_rows[0].cleaned_value.as_deref(),
-            Some("false")
-        );
-        assert_eq!(
-            flag_dup_out.preview_rows[2].cleaned_value.as_deref(),
-            Some("true")
-        );
         let flag_sc = ActiveSidecar {
             original_column: "name".to_owned(),
             clean_column: "name_clean".to_owned(),
             parquet_bytes: flag_dup_out.sidecar_parquet_bytes,
         };
-        let flag_stats = engine
+        let flag_stats = stats_engine
             .column_statistics(dataset_id, &base_bytes, &[flag_sc], "name", 5)
             .await?;
         assert_eq!(flag_stats.category, ColumnTypeCategory::Boolean);
 
-        // 10. RemoveDuplicates (`name` duplicate at row 2 omitted -> 3 unique rows remain)
-        let rm_dup_out = engine
+        // Overlaid RemoveDuplicates clears duplicates.
+        let rm_dup_out = ops_engine
             .clean_column(
                 &base_bytes,
                 &[],
@@ -462,21 +322,19 @@ mod tests {
                 &CleaningOperation::RemoveDuplicates,
             )
             .await?;
-        assert_eq!(rm_dup_out.changed_row_count, 1);
-        assert!(rm_dup_out.preview_rows[2].changed);
         let rm_dup_sc = ActiveSidecar {
             original_column: "name".to_owned(),
             clean_column: "name_clean".to_owned(),
             parquet_bytes: rm_dup_out.sidecar_parquet_bytes,
         };
-        let dedup_summary = engine
+        let dedup_summary = stats_engine
             .find_duplicates(dataset_id, &base_bytes, &[rm_dup_sc], Some("name"))
             .await?;
         assert_eq!(dedup_summary.total_rows, 3);
         assert_eq!(dedup_summary.duplicate_row_count, 0);
 
-        // Verify raw base without sidecars is completely untouched.
-        let raw_dups = engine
+        // Raw base without sidecars remains untouched.
+        let raw_dups = stats_engine
             .find_duplicates(dataset_id, &base_bytes, &[], Some("name"))
             .await?;
         assert_eq!(raw_dups.total_rows, 4);
@@ -523,22 +381,9 @@ mod tests {
                 matches!(dup_res, Err(StatsError::UnknownColumn(_))),
                 "find_duplicates should reject `{bad_col}`, got {dup_res:?}"
             );
-
-            let clean_res = engine
-                .clean_column(
-                    &base_bytes,
-                    &[],
-                    bad_col,
-                    &CleaningOperation::TrimWhitespace,
-                )
-                .await;
-            assert!(
-                matches!(clean_res, Err(StatsError::UnknownColumn(_))),
-                "clean_column should reject `{bad_col}`, got {clean_res:?}"
-            );
         }
 
-        // Non-numeric column rejected for detect_outliers & FillNullMean.
+        // Non-numeric column rejected for detect_outliers.
         let non_num_outlier = engine
             .detect_outliers(dataset_id, &base_bytes, &[], "label", 3.0)
             .await;
@@ -546,24 +391,6 @@ mod tests {
             non_num_outlier,
             Err(StatsError::InvalidOperation(_))
         ));
-
-        let non_num_mean = engine
-            .clean_column(&base_bytes, &[], "label", &CleaningOperation::FillNullMean)
-            .await;
-        assert!(matches!(non_num_mean, Err(StatsError::InvalidOperation(_))));
-
-        // Invalid cast target rejected.
-        let bad_cast = engine
-            .clean_column(
-                &base_bytes,
-                &[],
-                "label",
-                &CleaningOperation::CastType {
-                    cast_target: "decimal999".to_owned(),
-                },
-            )
-            .await;
-        assert!(matches!(bad_cast, Err(StatsError::InvalidOperation(_))));
         Ok(())
     }
 

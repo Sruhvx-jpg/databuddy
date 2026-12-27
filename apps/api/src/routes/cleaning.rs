@@ -1,17 +1,15 @@
 use actix_web::{HttpRequest, web};
+use db_data_ops::{CleaningPreview, DataOpsError, parse_cleaning_operation};
 use db_db::{AuditAction, CleaningSidecarRecord, DbError, NewCleaningSidecar};
-use db_mcp::parse_cleaning_operation;
 use db_res_err_msg::{ApiError, ApiResponse};
-use db_stats::CleaningPreview;
 use db_storage::{DatasetObjectStore, StorageError, sidecar_parquet_key};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::middleware::{AuthUser, validate_mutating_origin};
-use crate::routes::data::load_dataset_base_parquet;
-use crate::routes::statistics::{
-    load_owned_dataset_and_sidecars, map_stats_error, parse_dataset_uuid,
+use crate::routes::data::{
+    load_dataset_base_parquet, load_owned_dataset_and_sidecars, parse_dataset_uuid,
 };
 use crate::state::AppState;
 
@@ -130,10 +128,10 @@ async fn apply_cleaning(
         load_owned_dataset_and_sidecars(&state, auth.id, payload.dataset_id).await?;
 
     let outcome = state
-        .stats
+        .data_ops
         .clean_column(&base_bytes, &sidecars, &column_name, &op)
         .await
-        .map_err(map_stats_error)?;
+        .map_err(map_data_ops_error)?;
 
     let sidecar_id = Uuid::new_v4();
     let storage_key = sidecar_parquet_key(auth.id, dataset.id, sidecar_id);
@@ -326,7 +324,7 @@ async fn preview_cleaning(
         })?;
 
     let preview = state
-        .stats
+        .data_ops
         .preview_sidecar_diff(
             dataset.id,
             &base_bytes,
@@ -337,7 +335,7 @@ async fn preview_cleaning(
             limit,
         )
         .await
-        .map_err(map_stats_error)?;
+        .map_err(map_data_ops_error)?;
 
     Ok(ApiResponse::ok(preview))
 }
@@ -387,4 +385,19 @@ async fn revert_cleaning(
         dataset_id: payload.dataset_id,
         column_name,
     }))
+}
+
+/// Maps `db_data_ops::DataOpsError` to the frozen Databuddy HTTP error taxonomy.
+fn map_data_ops_error(err: DataOpsError) -> ApiError {
+    match err {
+        DataOpsError::UnknownColumn(col) => {
+            ApiError::bad_request(format!("Column `{col}` does not exist in dataset schema."))
+        }
+        DataOpsError::InvalidOperation(msg) => ApiError::unprocessable(msg),
+        DataOpsError::Timeout => ApiError::unprocessable("Data cleaning operation timed out."),
+        DataOpsError::Engine(msg) => {
+            tracing::error!(error = %msg, "data ops engine failure");
+            ApiError::internal()
+        }
+    }
 }

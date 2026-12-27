@@ -11,7 +11,7 @@ use db_res_err_msg::{ApiError, ErrorCode};
 use uuid::Uuid;
 
 use crate::middleware::validate_mutating_origin;
-use crate::routes::statistics::load_owned_dataset_and_sidecars;
+use crate::routes::data::load_owned_dataset_and_sidecars;
 use crate::state::{AUTH_COOKIE_NAME, AppState};
 
 const MAX_MCP_BODY_BYTES: usize = 65_536;
@@ -68,6 +68,7 @@ fn build_mcp_server(state: &AppState) -> McpServer {
         state.db.clone(),
         Arc::clone(&state.storage),
         Arc::clone(&state.stats),
+        Arc::clone(&state.data_ops),
         Arc::clone(&state.jwt),
         provider,
     )

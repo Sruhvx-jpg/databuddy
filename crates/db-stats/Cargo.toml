@@ -12,16 +12,15 @@ workspace = true
 [dependencies]
 arrow = { version = "60.3.0", features = ["csv"] }
 async-trait = { workspace = true }
-bytes = "1.12.2"
 datafusion = "56.0.0"
+db-dataset = { version = "0.1.0", path = "../db-dataset" }
 db-storage = { version = "0.1.0", path = "../db-storage" }
-futures = "0.3.34"
-object_store = "0.14.3"
-parquet = { version = "60.3.0", features = ["arrow"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio.workspace = true
 uuid = { workspace = true }
 
 [dev-dependencies]
+db-data-ops = { path = "../db-data-ops" }
+parquet = { version = "60.3.0", features = ["arrow"] }
 serde_json.workspace = true

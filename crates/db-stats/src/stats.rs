@@ -1,15 +1,12 @@
-use std::collections::HashSet;
-
 use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, UInt64Array};
 use arrow::datatypes::DataType;
-use arrow::row::{RowConverter, SortField};
 use datafusion::common::Column;
 use datafusion::functions_aggregate::expr_fn::{count, count_distinct};
 use datafusion::prelude::{Expr, SessionContext, cast, lit};
+use db_dataset::{EffectiveDataset, detect_duplicate_mask, format_array_value, percentile_linear};
 use db_storage::ROW_ID_COLUMN;
 use uuid::Uuid;
 
-use crate::loader::{EffectiveDataset, format_array_value};
 use crate::types::{
     ColumnStatistics, ColumnTypeCategory, CorrelationMatrix, CorrelationPair, DatasetProfile,
     DuplicateSummary, NumericColumnStats, OutlierSummary, SchemaField, StatsError, TopValueEntry,
@@ -602,48 +599,6 @@ pub(crate) async fn compute_duplicates(
     })
 }
 
-/// Computes a per-row boolean mask where `false` marks the first occurrence of a row key
-/// and `true` marks every subsequent duplicate occurrence.
-pub(crate) fn detect_duplicate_mask(columns: &[ArrayRef]) -> Result<Vec<bool>, StatsError> {
-    let Some(first_col) = columns.first() else {
-        return Ok(Vec::new());
-    };
-    let num_rows = first_col.len();
-    if num_rows == 0 {
-        return Ok(Vec::new());
-    }
-
-    let sort_fields: Vec<SortField> = columns
-        .iter()
-        .map(|col| SortField::new(col.data_type().clone()))
-        .collect();
-
-    if let Ok(converter) = RowConverter::new(sort_fields)
-        && let Ok(rows) = converter.convert_columns(columns)
-    {
-        let mut seen = HashSet::with_capacity(num_rows);
-        let mut mask = Vec::with_capacity(num_rows);
-        for row_idx in 0..num_rows {
-            let is_first = seen.insert(rows.row(row_idx));
-            mask.push(!is_first);
-        }
-        return Ok(mask);
-    }
-
-    // Fallback for nested Arrow types unsupported by `RowConverter`.
-    let mut seen: HashSet<Vec<Option<String>>> = HashSet::with_capacity(num_rows);
-    let mut mask = Vec::with_capacity(num_rows);
-    for row_idx in 0..num_rows {
-        let mut key = Vec::with_capacity(columns.len());
-        for col in columns {
-            key.push(format_array_value(col.as_ref(), row_idx)?);
-        }
-        let is_first = seen.insert(key);
-        mask.push(!is_first);
-    }
-    Ok(mask)
-}
-
 /// Computes `NumericColumnStats` from a mutable slice of finite `f64` values.
 ///
 /// Uses population standard deviation (`sqrt(sum((x - mean)^2) / n)`) and linear-interpolation
@@ -708,19 +663,6 @@ pub(crate) fn compute_mean_and_population_std_dev(values: &[f64]) -> Option<(f64
     let sum_sq_diff: f64 = values.iter().map(|&x| (x - mean).powi(2)).sum();
     let variance = sum_sq_diff / n;
     Some((mean, variance.sqrt()))
-}
-
-/// Computes the linear-interpolated percentile (`p` in `[0.0, 1.0]`) on a non-empty sorted slice.
-pub(crate) fn percentile_linear(sorted: &[f64], p: f64) -> f64 {
-    if sorted.len() <= 1 {
-        return sorted.first().copied().unwrap_or(0.0);
-    }
-    let clamped_p = p.clamp(0.0, 1.0);
-    let rank = clamped_p * (sorted.len() - 1) as f64;
-    let lo = rank.floor() as usize;
-    let hi = rank.ceil() as usize;
-    let frac = rank - lo as f64;
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
 /// Computes Pearson correlation `r` across paired non-null finite observations.

@@ -1,4 +1,6 @@
-use db_stats::CleaningOperation;
+pub use db_data_ops::{
+    ALLOWED_CAST_TARGETS, ALLOWED_CLEANING_TRANSFORMS, parse_cleaning_operation,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,23 +17,6 @@ pub const MCP_SERVER_VERSION: &str = "0.1.0";
 
 /// Hard upper bound (in UTF-8 bytes) for serialized JSON text returned in `content[0].text`.
 pub const MAX_MCP_OUTPUT_BYTES: usize = 16_384;
-
-/// Allowed non-destructive cleaning transform identifiers aligned 1:1 with `@databuddy/contracts`.
-pub const ALLOWED_CLEANING_TRANSFORMS: [&str; 10] = [
-    "trim_whitespace",
-    "to_lowercase",
-    "to_uppercase",
-    "fill_null_constant",
-    "fill_null_mean",
-    "fill_null_median",
-    "drop_null_rows",
-    "cast_type",
-    "flag_duplicates",
-    "remove_duplicates",
-];
-
-/// Allowed cast target types for `cast_type` aligned 1:1 with `@databuddy/contracts`.
-pub const ALLOWED_CAST_TARGETS: [&str; 4] = ["int64", "float64", "utf8", "boolean"];
 
 /// Flat small-LLM-friendly MCP tool definition exposed by `tools/list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,49 +191,6 @@ pub fn tool_descriptors() -> Vec<McpToolDescriptor> {
             description: def.description,
         })
         .collect()
-}
-
-/// Parses and validates a non-destructive cleaning transform specification shared by REST & MCP.
-pub fn parse_cleaning_operation(
-    transform: &str,
-    fill_value: Option<String>,
-    cast_target: Option<String>,
-) -> Result<CleaningOperation, String> {
-    match transform.trim() {
-        "trim_whitespace" => Ok(CleaningOperation::TrimWhitespace),
-        "to_lowercase" => Ok(CleaningOperation::ToLowercase),
-        "to_uppercase" => Ok(CleaningOperation::ToUppercase),
-        "fill_null_constant" => {
-            let value = fill_value.ok_or_else(|| {
-                "fill_value is required when transform is `fill_null_constant`".to_owned()
-            })?;
-            Ok(CleaningOperation::FillNullConstant { fill_value: value })
-        }
-        "fill_null_mean" => Ok(CleaningOperation::FillNullMean),
-        "fill_null_median" => Ok(CleaningOperation::FillNullMedian),
-        "drop_null_rows" => Ok(CleaningOperation::DropNullRows),
-        "cast_type" => {
-            let target = cast_target.ok_or_else(|| {
-                "cast_target is required when transform is `cast_type`".to_owned()
-            })?;
-            let normalized = target.trim().to_ascii_lowercase();
-            if !ALLOWED_CAST_TARGETS.contains(&normalized.as_str()) {
-                return Err(format!(
-                    "unsupported cast_target `{target}`; expected one of: {}",
-                    ALLOWED_CAST_TARGETS.join(", ")
-                ));
-            }
-            Ok(CleaningOperation::CastType {
-                cast_target: normalized,
-            })
-        }
-        "flag_duplicates" => Ok(CleaningOperation::FlagDuplicates),
-        "remove_duplicates" => Ok(CleaningOperation::RemoveDuplicates),
-        other => Err(format!(
-            "unsupported cleaning transform `{other}`; expected one of: {}",
-            ALLOWED_CLEANING_TRANSFORMS.join(", ")
-        )),
-    }
 }
 
 /// Serializes `value` as compact JSON, capping output strictly to `MAX_MCP_OUTPUT_BYTES`.

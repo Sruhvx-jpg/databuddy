@@ -1,15 +1,13 @@
 use actix_web::web;
-use db_db::{DatasetRecord, DbError};
 use db_res_err_msg::{ApiError, ApiResponse};
 use db_stats::{
-    ActiveSidecar, ColumnStatistics, CorrelationMatrix, DatasetProfile, DuplicateSummary,
-    OutlierSummary, StatsError,
+    ColumnStatistics, CorrelationMatrix, DatasetProfile, DuplicateSummary, OutlierSummary,
+    StatsError,
 };
 use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::middleware::AuthUser;
-use crate::routes::data::{load_active_sidecar_inputs, load_dataset_base_parquet};
+use crate::routes::data::{load_owned_dataset_and_sidecars, parse_dataset_uuid};
 use crate::state::AppState;
 
 const DEFAULT_TOP_N: usize = 10;
@@ -174,59 +172,8 @@ async fn find_duplicates(
     Ok(ApiResponse::ok(summary))
 }
 
-/// Parses a dataset UUID path parameter or returns `400 BAD_REQUEST`.
-pub(crate) fn parse_dataset_uuid(raw: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(raw.trim()).map_err(|_| ApiError::bad_request("Invalid dataset ID."))
-}
-
-/// Loads a dataset record strictly owned by `user_id`, its base Parquet bytes (including
-/// AAD-decrypted `external_s3`), and all active cleaning sidecars converted to `ActiveSidecar`.
-pub(crate) async fn load_owned_dataset_and_sidecars(
-    state: &AppState,
-    user_id: Uuid,
-    dataset_id: Uuid,
-) -> Result<(DatasetRecord, Vec<u8>, Vec<ActiveSidecar>), ApiError> {
-    let dataset = state
-        .db
-        .get_dataset(user_id, dataset_id)
-        .await
-        .map_err(|err| match err {
-            DbError::NotFound => ApiError::not_found("Requested dataset was not found."),
-            other => {
-                tracing::error!(error = %other, dataset_id = %dataset_id, "failed to load dataset");
-                ApiError::internal()
-            }
-        })?;
-
-    if dataset.user_id != user_id {
-        return Err(ApiError::not_found("Requested dataset was not found."));
-    }
-
-    let base_bytes = load_dataset_base_parquet(state, user_id, &dataset).await?;
-    let sidecars = load_active_sidecars(state, user_id, dataset_id).await?;
-
-    Ok((dataset, base_bytes, sidecars))
-}
-
-/// Converts `db_storage::SidecarInput` overlays into `db_stats::ActiveSidecar` descriptors.
-pub(crate) async fn load_active_sidecars(
-    state: &AppState,
-    user_id: Uuid,
-    dataset_id: Uuid,
-) -> Result<Vec<ActiveSidecar>, ApiError> {
-    let inputs = load_active_sidecar_inputs(state, user_id, dataset_id).await?;
-    Ok(inputs
-        .into_iter()
-        .map(|input| ActiveSidecar {
-            original_column: input.original_column,
-            clean_column: input.clean_column,
-            parquet_bytes: input.parquet_bytes,
-        })
-        .collect())
-}
-
 /// Maps `db_stats::StatsError` to the frozen Databuddy HTTP error taxonomy.
-pub(crate) fn map_stats_error(err: StatsError) -> ApiError {
+fn map_stats_error(err: StatsError) -> ApiError {
     match err {
         StatsError::UnknownColumn(col) => {
             ApiError::bad_request(format!("Column `{col}` does not exist in dataset schema."))

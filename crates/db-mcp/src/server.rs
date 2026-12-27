@@ -4,10 +4,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use db_crypto::JwtService;
+use db_data_ops::{CleaningPreview, DataOpsEngine, DataOpsError};
+use db_dataset::ActiveSidecar;
 use db_db::{
     AuditAction, CleaningSidecarRecord, Database, DatasetRecord, DbError, NewCleaningSidecar,
 };
-use db_stats::{ActiveSidecar, CleaningPreview, DataFusionStatsEngine, StatsError};
+use db_stats::{DataFusionStatsEngine, StatsError};
 use db_storage::{
     DatasetObjectStore, ObjectStoreBackend, ROW_ID_COLUMN, inspect_and_validate_parquet,
     sidecar_parquet_key,
@@ -158,24 +160,27 @@ pub enum McpHttpResponse {
     Json(Value),
 }
 
-/// Hardened Streamable HTTP MCP server sharing `DataFusionStatsEngine` as Single Source of Truth.
+/// Hardened Streamable HTTP MCP server sharing `DataFusionStatsEngine` and `DataOpsEngine`
+/// as Single Source of Truth.
 #[derive(Debug, Clone)]
 pub struct McpServer {
     db: Database,
     storage: Arc<ObjectStoreBackend>,
     stats: Arc<DataFusionStatsEngine>,
+    data_ops: Arc<DataOpsEngine>,
     jwt: Arc<JwtService>,
     provider: Arc<dyn McpDatasetProvider>,
 }
 
 impl McpServer {
     /// Constructs a new `McpServer` wired to the shared database, object store, stats engine,
-    /// JWT verifier, and tenant-scoped dataset loader.
+    /// data ops engine, JWT verifier, and tenant-scoped dataset loader.
     #[must_use]
     pub fn new(
         db: Database,
         storage: Arc<ObjectStoreBackend>,
         stats: Arc<DataFusionStatsEngine>,
+        data_ops: Arc<DataOpsEngine>,
         jwt: Arc<JwtService>,
         provider: Arc<dyn McpDatasetProvider>,
     ) -> Self {
@@ -183,6 +188,7 @@ impl McpServer {
             db,
             storage,
             stats,
+            data_ops,
             jwt,
             provider,
         }
@@ -566,7 +572,7 @@ impl McpServer {
 
         let loaded = self.load_verified_dataset(auth_user_id, dataset_id).await?;
         let outcome = self
-            .stats
+            .data_ops
             .clean_column(
                 &loaded.base_parquet,
                 &loaded.active_sidecars,
@@ -574,7 +580,7 @@ impl McpServer {
                 &op,
             )
             .await
-            .map_err(map_stats_error)?;
+            .map_err(map_data_ops_error)?;
 
         let sidecar_id = Uuid::new_v4();
         let storage_key = sidecar_parquet_key(auth_user_id, dataset_id, sidecar_id);
@@ -803,6 +809,17 @@ fn map_stats_error(err: StatsError) -> McpError {
         StatsError::InvalidOperation(msg) => McpError::InvalidParams(msg),
         StatsError::Timeout => McpError::InvalidParams("query execution timed out".to_owned()),
         StatsError::Engine(msg) => McpError::Internal(msg),
+    }
+}
+
+fn map_data_ops_error(err: DataOpsError) -> McpError {
+    match err {
+        DataOpsError::UnknownColumn(col) => {
+            McpError::InvalidParams(format!("column `{col}` does not exist in dataset schema"))
+        }
+        DataOpsError::InvalidOperation(msg) => McpError::InvalidParams(msg),
+        DataOpsError::Timeout => McpError::InvalidParams("query execution timed out".to_owned()),
+        DataOpsError::Engine(msg) => McpError::Internal(msg),
     }
 }
 

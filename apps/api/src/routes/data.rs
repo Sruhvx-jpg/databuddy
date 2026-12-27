@@ -6,14 +6,15 @@ use actix_multipart::Multipart;
 use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, web};
 use db_crypto::{CryptoError, EncryptedPayload, SecretCipher, build_connection_aad, sha256_hex};
+use db_dataset::ActiveSidecar;
 use db_db::{
     AuditAction, DataConnectionRecord, DatasetRecord, DbError, NewDataConnection, NewDataset,
 };
 use db_res_err_msg::{ApiError, ApiResponse};
 use db_storage::{
-    DatasetObjectStore, ObjectStoreBackend, ROW_ID_COLUMN, S3StoreConfig, SidecarInput,
-    StorageError, base_parquet_key, csv_bytes_to_parquet, export_parquet_key,
-    inspect_and_validate_parquet, materialize_merged_parquet, validate_storage_key,
+    DatasetObjectStore, ObjectStoreBackend, ROW_ID_COLUMN, S3StoreConfig, StorageError,
+    base_parquet_key, csv_bytes_to_parquet, export_parquet_key, inspect_and_validate_parquet,
+    materialize_merged_parquet, validate_storage_key,
 };
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -373,12 +374,46 @@ pub async fn load_dataset_base_parquet(
         })
 }
 
-/// Loads all active cleaning sidecar payloads for `dataset_id` owned by `user_id`.
-pub async fn load_active_sidecar_inputs(
+/// Parses a dataset UUID path parameter or returns `400 BAD_REQUEST`.
+pub(crate) fn parse_dataset_uuid(raw: &str) -> Result<Uuid, ApiError> {
+    parse_uuid_param(raw, "dataset ID")
+}
+
+/// Loads a dataset record strictly owned by `user_id`, its base Parquet bytes (including
+/// AAD-decrypted `external_s3`), and all active cleaning sidecar overlays.
+pub(crate) async fn load_owned_dataset_and_sidecars(
     state: &AppState,
     user_id: Uuid,
     dataset_id: Uuid,
-) -> Result<Vec<SidecarInput>, ApiError> {
+) -> Result<(DatasetRecord, Vec<u8>, Vec<ActiveSidecar>), ApiError> {
+    let dataset = state
+        .db
+        .get_dataset(user_id, dataset_id)
+        .await
+        .map_err(|err| match err {
+            DbError::NotFound => ApiError::not_found("Requested dataset was not found."),
+            other => {
+                tracing::error!(error = %other, dataset_id = %dataset_id, "failed to load dataset");
+                ApiError::internal()
+            }
+        })?;
+
+    if dataset.user_id != user_id {
+        return Err(ApiError::not_found("Requested dataset was not found."));
+    }
+
+    let base_bytes = load_dataset_base_parquet(state, user_id, &dataset).await?;
+    let sidecars = load_active_sidecars(state, user_id, dataset_id).await?;
+
+    Ok((dataset, base_bytes, sidecars))
+}
+
+/// Loads all active cleaning sidecar overlays for `dataset_id` owned by `user_id`.
+pub async fn load_active_sidecars(
+    state: &AppState,
+    user_id: Uuid,
+    dataset_id: Uuid,
+) -> Result<Vec<ActiveSidecar>, ApiError> {
     let sidecars = state
         .db
         .list_active_sidecars(user_id, dataset_id)
@@ -429,7 +464,7 @@ pub async fn load_active_sidecar_inputs(
                 .ok_or_else(ApiError::internal)?
         };
 
-        inputs.push(SidecarInput {
+        inputs.push(ActiveSidecar {
             original_column: sidecar.column_name,
             clean_column,
             parquet_bytes,
@@ -1134,7 +1169,7 @@ async fn export_dataset(
         })?;
 
     let base_bytes = load_dataset_base_parquet(&state, auth.id, &dataset).await?;
-    let sidecar_inputs = load_active_sidecar_inputs(&state, auth.id, dataset_id).await?;
+    let sidecar_inputs = load_active_sidecars(&state, auth.id, dataset_id).await?;
     let sidecar_count = sidecar_inputs.len();
 
     let merged_bytes = tokio::task::spawn_blocking(move || {
