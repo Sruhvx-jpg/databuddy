@@ -3,7 +3,7 @@ use std::future::{Ready, ready};
 use actix_web::dev::Payload;
 use actix_web::{FromRequest, HttpRequest, web};
 use db_crypto::constant_time_eq;
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 
 use crate::state::{AppState, INTERNAL_SERVICE_SECRET_HEADER};
 

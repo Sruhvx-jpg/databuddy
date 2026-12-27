@@ -5,7 +5,7 @@ use actix_web::dev::Payload;
 use actix_web::http::header;
 use actix_web::{FromRequest, HttpRequest, web};
 use cookie::Cookie;
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 use time::OffsetDateTime;
 use uuid::Uuid;
 

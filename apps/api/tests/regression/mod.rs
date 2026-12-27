@@ -7,7 +7,7 @@ use api::middleware::SecurityHeadersMiddleware;
 use api::routes::credits::calculate_credits_used;
 use db_crypto::sha256_hex;
 use db_db::NewCleaningSidecar;
-use db_http::{ApiError, ApiResponse, ErrorCode, INTERNAL_ERROR_MESSAGE};
+use db_res_err_msg::{ApiError, ApiResponse, ErrorCode, INTERNAL_ERROR_MESSAGE};
 use db_storage::{
     DatasetObjectStore, ROW_ID_COLUMN, StorageError, base_parquet_key, csv_bytes_to_parquet,
     inspect_and_validate_parquet, read_parquet_batches, sidecar_parquet_key,

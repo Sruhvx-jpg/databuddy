@@ -1,7 +1,7 @@
 use actix_web::HttpRequest;
 use actix_web::http::header;
 use db_config::AppConfig;
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 
 /// Validates the `Origin` header on mutating browser endpoints against `config.cors_allowed_origins`.
 ///

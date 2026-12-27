@@ -4,7 +4,7 @@ members = [
     "apps/api",
     "crates/db-config",
     "crates/db-telemetry",
-    "crates/db-http",
+    "crates/db-res-err-msg",
     "crates/db-crypto",
     "crates/db-db",
     "crates/db-storage",

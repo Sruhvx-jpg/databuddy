@@ -1,5 +1,5 @@
 use actix_web::web;
-use db_http::ApiResponse;
+use db_res_err_msg::ApiResponse;
 use serde::Serialize;
 
 /// Health status response aligned with `@databuddy/contracts` `HealthStatus`.

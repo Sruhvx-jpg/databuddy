@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use db_crypto::{CryptoError, SsrfValidator};
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 use db_storage::{ROW_ID_COLUMN, StorageError, csv_bytes_to_parquet};
 use serde::{Deserialize, Serialize};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};

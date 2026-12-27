@@ -3,7 +3,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use actix_web::HttpRequest;
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 
 /// Default maximum authentication requests per sliding window per IP.
 pub const DEFAULT_AUTH_MAX_REQUESTS: usize = 10;

@@ -1,6 +1,6 @@
 use actix_web::{HttpRequest, web};
 use db_db::{ChatMessageRecord, ChatSessionRecord, DbError};
-use db_http::{ApiError, ApiResponse};
+use db_res_err_msg::{ApiError, ApiResponse};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;

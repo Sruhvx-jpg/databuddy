@@ -341,8 +341,8 @@ dependencies = [
  "db-config",
  "db-crypto",
  "db-db",
- "db-http",
  "db-mcp",
+ "db-res-err-msg",
  "db-stats",
  "db-storage",
  "db-telemetry",
@@ -1940,16 +1940,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "db-http"
-version = "0.1.0"
-dependencies = [
- "actix-web",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "db-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1964,6 +1954,16 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "db-res-err-msg"
+version = "0.1.0"
+dependencies = [
+ "actix-web",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

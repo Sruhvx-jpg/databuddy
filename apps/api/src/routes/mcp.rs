@@ -4,10 +4,10 @@ use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, web};
 use bytes::Bytes;
 use cookie::Cookie;
-use db_http::{ApiError, ErrorCode};
 use db_mcp::{
     BoxFuture, LoadedMcpDataset, McpDatasetProvider, McpError, McpHttpResponse, McpServer,
 };
+use db_res_err_msg::{ApiError, ErrorCode};
 use uuid::Uuid;
 
 use crate::middleware::validate_mutating_origin;

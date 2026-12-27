@@ -12,7 +12,7 @@ use actix_web::error::JsonPayloadError;
 use actix_web::http::header::{self, HeaderName};
 use actix_web::{App, web};
 use db_config::AppConfig;
-use db_http::ApiError;
+use db_res_err_msg::ApiError;
 use db_telemetry::{DatabuddyRootSpanBuilder, REQUEST_ID_HEADER, RequestIdHeaderMiddleware};
 use tracing_actix_web::TracingLogger;
 

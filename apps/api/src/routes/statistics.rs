@@ -1,6 +1,6 @@
 use actix_web::web;
 use db_db::{DatasetRecord, DbError};
-use db_http::{ApiError, ApiResponse};
+use db_res_err_msg::{ApiError, ApiResponse};
 use db_stats::{
     ActiveSidecar, ColumnStatistics, CorrelationMatrix, DatasetProfile, DuplicateSummary,
     OutlierSummary, StatsError,

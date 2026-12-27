@@ -5,7 +5,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use cookie::{CookieBuilder, SameSite};
 use db_crypto::PasswordHasher;
 use db_db::{AuditAction, DbError, UserRecord};
-use db_http::{ApiError, ApiResponse};
+use db_res_err_msg::{ApiError, ApiResponse};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;

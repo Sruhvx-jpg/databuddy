@@ -1,6 +1,6 @@
 use actix_web::web;
 use db_db::{AuditAction, CreditEntryType, CreditLedgerRecord, CreditRepository, DbError};
-use db_http::{ApiError, ApiResponse};
+use db_res_err_msg::{ApiError, ApiResponse};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;

@@ -9,7 +9,7 @@ use db_crypto::{CryptoError, EncryptedPayload, SecretCipher, build_connection_aa
 use db_db::{
     AuditAction, DataConnectionRecord, DatasetRecord, DbError, NewDataConnection, NewDataset,
 };
-use db_http::{ApiError, ApiResponse};
+use db_res_err_msg::{ApiError, ApiResponse};
 use db_storage::{
     DatasetObjectStore, ObjectStoreBackend, ROW_ID_COLUMN, S3StoreConfig, SidecarInput,
     StorageError, base_parquet_key, csv_bytes_to_parquet, export_parquet_key,
