@@ -28,10 +28,8 @@ export const E2E_API_URL = `http://127.0.0.1:${String(E2E_API_PORT)}`;
 export const E2E_AGENT_URL = `http://127.0.0.1:${String(E2E_AGENT_PORT)}`;
 export const E2E_WEB_URL = `http://127.0.0.1:${String(E2E_WEB_PORT)}`;
 
-export const E2E_MASTER_KEY_HEX =
-  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-export const E2E_JWT_SECRET = "e2e-jwt-secret-key-with-at-least-32-characters";
-export const E2E_INTERNAL_SERVICE_SECRET =
-  "e2e-internal-service-secret-at-least-32-chars";
+export const E2E_MASTER_KEY_HEX = "0".repeat(64);
+export const E2E_JWT_SECRET = "test-e2e-jwt-".padEnd(40, "0");
+export const E2E_INTERNAL_SERVICE_SECRET = "test-e2e-internal-".padEnd(40, "0");
 export const E2E_STARTER_AI_CREDITS = 100;
 export const E2E_CREDIT_RESERVE_DEPOSIT = 5;
