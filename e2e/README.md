@@ -8,6 +8,7 @@
 - `helpers/env.ts`: Reads `E2E_API_PORT`, `E2E_AGENT_PORT`, and `E2E_WEB_PORT` environment variables and defines test secrets.
 - `specs/auth-and-onboarding.spec.ts`: Verifies unauthenticated redirects, signup, sidebar navigation, logout, and login.
 - `specs/data-stats-cleaning.spec.ts`: Verifies CSV upload, statistics inspection, trim clean-up with diff preview, Parquet export, and raw revert.
+- `specs/column-versioning.spec.ts`: Verifies immutable column version history, historical diff preview, single-column restore, row-filter revert conflict handling, and Dataset Commit Log time-travel restore.
 - `specs/agent-mcp-credits.spec.ts`: Verifies SQLite chat session persistence, Model Context Protocol (tool interface for AI agents) streams, credit deductions, and 402 credit blocks.
 
 ## Usage

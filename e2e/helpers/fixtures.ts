@@ -75,6 +75,21 @@ export function buildSalesCsvFixture(): CsvUploadFixture {
   };
 }
 
+export function buildVersioningCsvFixture(): CsvUploadFixture {
+  const csv = [
+    "region,amount",
+    '"  NORTH ",10',
+    '"  south ",20',
+    '"  NORTH ",',
+  ].join("\n");
+
+  return {
+    name: "versioned.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from(csv, "utf8"),
+  };
+}
+
 export async function signupViaUi(
   page: Page,
   user: TestUserCredentials,
