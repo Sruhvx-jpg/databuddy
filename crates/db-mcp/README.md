@@ -24,7 +24,7 @@ Both engines share exact behavior with the REST API.
 - **Dataset Ownership Isolation**: `McpDatasetProvider` and `McpServer` verify that the authenticated `user_id` owns every requested `dataset_id` before any read or write.
 - **Strict 7-Tool Allow-List**: `ALLOWED_MCP_TOOLS` permits seven read and overlay (non-destructive column replacement) tools and rejects destructive tools such as `delete_dataset` or `connect_database`.
 - **Flat Scalar Schemas**: `tool_definitions` returns JSON Schema objects with `additionalProperties: false` and zero to five scalar properties for small language models.
-- **Audit Log Persistence**: Every `tools/call` request writes an `AuditAction::McpToolCall` record, and every `clean_column` call writes an `AuditAction::CleanApply` record.
+- **Audit Log Persistence**: Every `tools/call` request writes an `AuditAction::McpToolCall` record, every `clean_column` call writes an `AuditAction::CleanApply` record (with `commitVersion` and `columnVersion`), and every `revert_column_cleaning` call writes an `AuditAction::CleanRevert` record.
 - **16 KiB Output Limit (UTF-8 Safe)**: `cap_mcp_output` limits serialized tool text to `MAX_MCP_OUTPUT_BYTES` (`16_384` bytes) at valid UTF-8 (variable-width character encoding) boundaries.
 
 When a tool result exceeds `MAX_MCP_OUTPUT_BYTES` (`16_384` bytes), `cap_mcp_output` uses binary search over UTF-8 character boundaries to build a valid JSON envelope.
@@ -47,7 +47,8 @@ In this table, UUID means Universally Unique Identifier.
 The `transform` argument in `clean_column` accepts one value from `ALLOWED_CLEANING_TRANSFORMS`: `trim_whitespace`, `to_lowercase`, `to_uppercase`, `fill_null_constant`, `fill_null_mean`, `fill_null_median`, `drop_null_rows`, `cast_type`, `flag_duplicates`, or `remove_duplicates`.
 `clean_column` requires `fill_value` only when `transform` equals `fill_null_constant`.
 `clean_column` requires `cast_target` only for `cast_type`, and `cast_target` accepts one value from `ALLOWED_CAST_TARGETS`: `int64`, `float64`, `utf8`, or `boolean`.
-The `clean_column` handler deactivates prior active sidecars on the same `(dataset_id, column_name)` pair before it stores the new sidecar record.
+The `clean_column` handler commits each immutable sidecar atomically through `Database::commit_clean_column` and returns `commitVersion`, `columnVersion`, `parentColumnVersion`, and `isRowFilter` alongside `sidecar` and `preview`.
+The `revert_column_cleaning` handler appends a `REVERT_COLUMN` commit through `Database::restore_column_version` and rejects unsafe single-column reverts of row-filtering columns when downstream cleaned columns depend on the filtered row set.
 
 ## Prerequisites
 

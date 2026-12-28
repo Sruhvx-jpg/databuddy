@@ -4,10 +4,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use db_crypto::JwtService;
-use db_data_ops::{CleaningPreview, DataOpsEngine, DataOpsError};
-use db_dataset::ActiveSidecar;
+use db_data_ops::{CleaningOperation, CleaningPreview, DataOpsEngine, DataOpsError};
+use db_dataset::{ActiveSidecar, DatasetError, load_base_dataset};
 use db_db::{
-    AuditAction, CleaningSidecarRecord, Database, DatasetRecord, DbError, NewCleaningSidecar,
+    AuditAction, CleaningSidecarRecord, CommitCleanColumnInput, Database, DatasetRecord, DbError,
 };
 use db_stats::{DataFusionStatsEngine, StatsError};
 use db_storage::{
@@ -448,6 +448,7 @@ impl McpServer {
                 "sourceType": record.source_type,
                 "sizeBytes": record.size_bytes,
                 "hasRowId": record.has_row_id,
+                "headCommitVersion": record.head_commit_version,
                 "activeSidecarCount": active_sidecars.len(),
                 "createdAt": created_at,
             }));
@@ -589,46 +590,52 @@ impl McpServer {
             .await
             .map_err(|err| McpError::Internal(err.to_string()))?;
 
-        // Deactivate any prior active sidecar(s) for `(dataset_id, column_name)`.
-        let existing_active = self
-            .db
-            .list_active_sidecars(auth_user_id, dataset_id)
-            .await
-            .map_err(|err| match err {
-                DbError::NotFound => McpError::DatasetNotFound,
-                other => McpError::Internal(other.to_string()),
-            })?;
-        for old in existing_active
-            .into_iter()
-            .filter(|s| s.column_name == column_name)
-        {
-            self.db
-                .set_sidecar_active(auth_user_id, old.id, false)
-                .await
-                .map_err(|err| McpError::Internal(err.to_string()))?;
-        }
+        let params_json = cleaning_operation_params_json(&op);
+        let is_row_filter = matches!(
+            op,
+            CleaningOperation::DropNullRows | CleaningOperation::RemoveDuplicates
+        );
+        let summary_json = json!({
+            "changedRowCount": outcome.changed_row_count,
+            "totalRowsSampled": outcome.total_rows_sampled,
+            "source": "mcp",
+        })
+        .to_string();
 
-        let saved = self
+        let (saved, commit) = match self
             .db
-            .create_sidecar(NewCleaningSidecar {
-                id: sidecar_id,
+            .commit_clean_column(CommitCleanColumnInput {
+                sidecar_id,
                 dataset_id,
                 user_id: auth_user_id,
                 column_name: column_name.clone(),
                 transform: op.transform_name().to_owned(),
-                storage_key,
+                params_json,
+                storage_key: storage_key.clone(),
+                is_row_filter,
+                summary_json,
             })
             .await
-            .map_err(|err| match err {
-                DbError::NotFound => McpError::DatasetNotFound,
-                other => McpError::Internal(other.to_string()),
-            })?;
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.storage.delete_key(&storage_key).await;
+                return Err(match err {
+                    DbError::NotFound => McpError::DatasetNotFound,
+                    DbError::InvalidState(msg) => McpError::InvalidParams(msg),
+                    other => McpError::Internal(other.to_string()),
+                });
+            }
+        };
 
         let audit_meta = json!({
             "sidecarId": saved.id,
             "columnName": saved.column_name,
             "transform": saved.transform,
             "changedRowCount": outcome.changed_row_count,
+            "commitVersion": commit.commit_version,
+            "columnVersion": saved.column_version,
+            "isRowFilter": saved.is_row_filter,
             "source": "mcp",
         })
         .to_string();
@@ -660,6 +667,10 @@ impl McpServer {
         Ok(json!({
             "sidecar": sidecar_json,
             "preview": preview_json,
+            "commitVersion": commit.commit_version,
+            "columnVersion": saved.column_version,
+            "parentColumnVersion": saved.parent_column_version,
+            "isRowFilter": saved.is_row_filter,
         }))
     }
 
@@ -671,41 +682,55 @@ impl McpServer {
         let dataset_id = parse_dataset_id(&args.dataset_id)?;
         let column_name = validate_non_empty_column(&args.column_name)?;
 
-        let dataset = self
+        let loaded = self.load_verified_dataset(auth_user_id, dataset_id).await?;
+        let base_dataset = load_base_dataset(&loaded.base_parquet).map_err(map_dataset_error)?;
+        let _ = base_dataset
+            .resolve_visible_column(column_name)
+            .map_err(map_dataset_error)?;
+
+        if !loaded
+            .active_sidecars
+            .iter()
+            .any(|sidecar| sidecar.original_column == column_name)
+        {
+            return Err(McpError::InvalidParams(format!(
+                "column `{column_name}` has no active cleaning overlay to revert"
+            )));
+        }
+
+        let commit = self
             .db
-            .get_dataset(auth_user_id, dataset_id)
+            .restore_column_version(auth_user_id, dataset_id, column_name, 0)
             .await
             .map_err(|err| match err {
                 DbError::NotFound => McpError::DatasetNotFound,
+                DbError::InvalidState(msg) => McpError::InvalidParams(msg),
                 other => McpError::Internal(other.to_string()),
             })?;
-        if dataset.user_id != auth_user_id {
-            return Err(McpError::DatasetNotFound);
-        }
 
-        let active = self
-            .db
-            .list_active_sidecars(auth_user_id, dataset_id)
+        let audit_meta = json!({
+            "columnName": column_name,
+            "commitVersion": commit.commit_version,
+            "restoredFromColumnVersion": 0,
+            "source": "mcp",
+        })
+        .to_string();
+
+        self.db
+            .append_audit_log(
+                Some(auth_user_id),
+                AuditAction::CleanRevert,
+                Some(&dataset_id.to_string()),
+                &audit_meta,
+            )
             .await
-            .map_err(|err| match err {
-                DbError::NotFound => McpError::DatasetNotFound,
-                other => McpError::Internal(other.to_string()),
-            })?;
-
-        let mut deactivated_count: usize = 0;
-        for sidecar in active.into_iter().filter(|s| s.column_name == column_name) {
-            self.db
-                .set_sidecar_active(auth_user_id, sidecar.id, false)
-                .await
-                .map_err(|err| McpError::Internal(err.to_string()))?;
-            deactivated_count += 1;
-        }
+            .map_err(|err| McpError::Internal(err.to_string()))?;
 
         Ok(json!({
             "reverted": true,
             "datasetId": dataset_id,
             "columnName": column_name,
-            "deactivatedCount": deactivated_count,
+            "commitVersion": commit.commit_version,
         }))
     }
 }
@@ -812,6 +837,17 @@ fn map_stats_error(err: StatsError) -> McpError {
     }
 }
 
+fn map_dataset_error(err: DatasetError) -> McpError {
+    match err {
+        DatasetError::UnknownColumn(col) => {
+            McpError::InvalidParams(format!("column `{col}` does not exist in dataset schema"))
+        }
+        DatasetError::InvalidOperation(msg) => McpError::InvalidParams(msg),
+        DatasetError::Timeout => McpError::InvalidParams("query execution timed out".to_owned()),
+        DatasetError::Engine(msg) => McpError::Internal(msg),
+    }
+}
+
 fn map_data_ops_error(err: DataOpsError) -> McpError {
     match err {
         DataOpsError::UnknownColumn(col) => {
@@ -828,6 +864,18 @@ fn extract_created_at<T: serde::Serialize>(record: &T) -> Result<Value, McpError
     Ok(val.get("created_at").cloned().unwrap_or(Value::Null))
 }
 
+fn cleaning_operation_params_json(op: &CleaningOperation) -> String {
+    match op {
+        CleaningOperation::FillNullConstant { fill_value } => {
+            json!({ "fillValue": fill_value }).to_string()
+        }
+        CleaningOperation::CastType { cast_target } => {
+            json!({ "castTarget": cast_target }).to_string()
+        }
+        _ => "{}".to_owned(),
+    }
+}
+
 fn sidecar_record_to_summary_json(record: &CleaningSidecarRecord) -> Result<Value, McpError> {
     let created_at = extract_created_at(record)?;
     Ok(json!({
@@ -837,6 +885,10 @@ fn sidecar_record_to_summary_json(record: &CleaningSidecarRecord) -> Result<Valu
         "transform": record.transform,
         "storageKey": record.storage_key,
         "active": record.active,
+        "columnVersion": record.column_version,
+        "parentColumnVersion": record.parent_column_version,
+        "isRowFilter": record.is_row_filter,
+        "createdCommitVersion": record.created_commit_version,
         "createdAt": created_at,
     }))
 }
