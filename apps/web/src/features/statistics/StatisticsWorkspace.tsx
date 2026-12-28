@@ -5,6 +5,8 @@ import type {
   ColumnStatistics,
   ColumnTypeCategory,
   CorrelationMatrix as CorrelationMatrixContract,
+  DatasetCommitAction,
+  DatasetHistoryResponse,
   DatasetProfile,
   DatasetSummary,
   ExportDatasetResponse,
@@ -41,7 +43,9 @@ import {
   Download,
   Eye,
   Hash,
+  History,
   Percent,
+  RotateCcw,
   Rows3,
   Sparkles,
   Upload,
@@ -52,11 +56,13 @@ import {
   exportDataset,
   getColumnStatistics,
   getCorrelationMatrix,
+  getDatasetHistory,
   getDatasetProfile,
   getExportDownloadUrl,
   isApiClientError,
   listDatasets,
   listSidecars,
+  restoreDatasetCommit,
 } from "@/lib/api-client";
 import { CleaningDrawer } from "./CleaningDrawer";
 
@@ -105,6 +111,31 @@ function getCategoryBadgeTone(category: ColumnTypeCategory): BadgeTone {
   }
 }
 
+function getCommitActionBadgeTone(action: DatasetCommitAction): BadgeTone {
+  switch (action) {
+    case "APPLY_CLEAN":
+      return "teal";
+    case "RESTORE_COLUMN":
+    case "REVERT_COLUMN":
+      return "gold";
+    case "RESTORE_COMMIT":
+      return "orange";
+  }
+}
+
+function formatCommitActionLabel(action: DatasetCommitAction): string {
+  switch (action) {
+    case "APPLY_CLEAN":
+      return "Apply Clean";
+    case "RESTORE_COLUMN":
+      return "Restore Column";
+    case "RESTORE_COMMIT":
+      return "Restore Commit";
+    case "REVERT_COLUMN":
+      return "Revert Column";
+  }
+}
+
 function StatisticsWorkspaceContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -123,6 +154,11 @@ function StatisticsWorkspaceContent() {
   const [sidecars, setSidecars] = useState<readonly CleaningSidecarSummary[]>(
     [],
   );
+  const [history, setHistory] = useState<DatasetHistoryResponse | null>(null);
+  const [restoringCommitVersion, setRestoringCommitVersion] = useState<
+    number | null
+  >(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [loadingProfile, setLoadingProfile] = useState<boolean>(false);
   const [profileError, setProfileError] = useState<string | null>(null);
 
@@ -195,6 +231,8 @@ function StatisticsWorkspaceContent() {
       setProfile(null);
       setCorrelations(null);
       setSidecars([]);
+      setHistory(null);
+      setHistoryError(null);
       setSelectedColumnName("");
       setColumnStats(null);
       return;
@@ -203,18 +241,31 @@ function StatisticsWorkspaceContent() {
     const controller = new AbortController();
     setLoadingProfile(true);
     setProfileError(null);
+    setHistoryError(null);
 
     async function loadDatasetAnalytics(): Promise<void> {
       try {
-        const [profileResult, corrResult, sidecarResult] = await Promise.all([
-          getDatasetProfile(selectedDatasetId, controller.signal),
-          getCorrelationMatrix(selectedDatasetId, controller.signal).catch(
-            () => null,
-          ),
-          listSidecars(selectedDatasetId, controller.signal).catch(() => ({
-            sidecars: [],
-          })),
-        ]);
+        let historyLoadError: string | null = null;
+        const [profileResult, corrResult, sidecarResult, historyResult] =
+          await Promise.all([
+            getDatasetProfile(selectedDatasetId, controller.signal),
+            getCorrelationMatrix(selectedDatasetId, controller.signal).catch(
+              () => null,
+            ),
+            listSidecars(selectedDatasetId, controller.signal).catch(() => ({
+              sidecars: [],
+            })),
+            getDatasetHistory(selectedDatasetId, controller.signal).catch(
+              (err: unknown) => {
+                if (!controller.signal.aborted) {
+                  historyLoadError = isApiClientError(err)
+                    ? err.message
+                    : "Unable to load dataset commit log.";
+                }
+                return null;
+              },
+            ),
+          ]);
 
         if (controller.signal.aborted) {
           return;
@@ -223,6 +274,8 @@ function StatisticsWorkspaceContent() {
         setProfile(profileResult);
         setCorrelations(corrResult);
         setSidecars(sidecarResult.sidecars);
+        setHistory(historyResult);
+        setHistoryError(historyLoadError);
 
         setSelectedColumnName((current) => {
           if (
@@ -336,6 +389,18 @@ function StatisticsWorkspaceContent() {
     return activeSidecarsByColumn.get(cleaningColumnName) ?? null;
   }, [activeSidecarsByColumn, cleaningColumnName]);
 
+  const cleaningColumnVersions = useMemo<
+    readonly CleaningSidecarSummary[]
+  >(() => {
+    if (cleaningColumnName === null) {
+      return [];
+    }
+    const source = history?.sidecars ?? sidecars;
+    return source
+      .filter((item) => item.columnName === cleaningColumnName)
+      .sort((a, b) => (b.columnVersion ?? 0) - (a.columnVersion ?? 0));
+  }, [cleaningColumnName, history, sidecars]);
+
   const handleCleaningChanged = useCallback((message: string) => {
     setToast({
       tone: "success",
@@ -344,6 +409,39 @@ function StatisticsWorkspaceContent() {
     });
     setRefreshTick((tick) => tick + 1);
   }, []);
+
+  async function handleRestoreCommit(
+    targetCommitVersion: number,
+  ): Promise<void> {
+    if (selectedDatasetId.length === 0) {
+      return;
+    }
+    setHistoryError(null);
+    setRestoringCommitVersion(targetCommitVersion);
+    try {
+      await restoreDatasetCommit({
+        datasetId: selectedDatasetId,
+        targetCommitVersion,
+      });
+      setToast({
+        tone: "success",
+        title: "Dataset snapshot restored",
+        message:
+          targetCommitVersion === 0
+            ? "Restored dataset to raw immutable base (v0)."
+            : `Restored dataset snapshot to commit v${String(targetCommitVersion)}.`,
+      });
+      setRefreshTick((tick) => tick + 1);
+    } catch (err: unknown) {
+      setHistoryError(
+        isApiClientError(err)
+          ? err.message
+          : "Unable to restore dataset commit snapshot.",
+      );
+    } finally {
+      setRestoringCommitVersion(null);
+    }
+  }
 
   async function handleExport(): Promise<void> {
     if (selectedDatasetId.length === 0) {
@@ -793,6 +891,138 @@ function StatisticsWorkspaceContent() {
                 />
               </section>
             )}
+
+            {(history !== null || historyError !== null) && (
+              <section aria-label="Dataset commit log">
+                <Card>
+                  <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <History
+                        size={16}
+                        className="text-[#134e4a]"
+                        aria-hidden="true"
+                      />
+                      <CardTitle as="h2">Dataset Commit Log</CardTitle>
+                      {history !== null && (
+                        <Badge tone="teal">
+                          HEAD v{String(history.headCommitVersion)}
+                        </Badge>
+                      )}
+                    </div>
+
+                    {history !== null && history.headCommitVersion > 0 && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        loading={restoringCommitVersion === 0}
+                        disabled={
+                          restoringCommitVersion !== null &&
+                          restoringCommitVersion !== 0
+                        }
+                        leftIcon={<RotateCcw size={14} />}
+                        onClick={() => {
+                          void handleRestoreCommit(0);
+                        }}
+                      >
+                        Restore raw (v0)
+                      </Button>
+                    )}
+                  </CardHeader>
+
+                  <CardContent className="flex flex-col gap-3">
+                    {historyError !== null && (
+                      <AlertBanner
+                        tone="error"
+                        title={
+                          history === null
+                            ? "Could not load commit log"
+                            : "Restore failed"
+                        }
+                        message={historyError}
+                      />
+                    )}
+
+                    {history !== null &&
+                      (history.commits.length === 0 ? (
+                        <p className="m-0 text-sm text-[#115e59]">
+                          No cleaning commits yet. Dataset is at immutable raw
+                          base (v0).
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-2">
+                          {history.commits.map((commit) => {
+                            const isHead =
+                              commit.commitVersion ===
+                              history.headCommitVersion;
+                            return (
+                              <div
+                                key={commit.id}
+                                className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#0f766e] bg-[#fbf7ee] px-3 py-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono text-xs font-semibold text-[#134e4a]">
+                                    v{String(commit.commitVersion)}
+                                  </span>
+                                  <Badge
+                                    tone={getCommitActionBadgeTone(
+                                      commit.action,
+                                    )}
+                                  >
+                                    {formatCommitActionLabel(commit.action)}
+                                  </Badge>
+                                  <span className="text-xs font-medium text-[#134e4a]">
+                                    {commit.targetColumn !== null
+                                      ? commit.targetColumn
+                                      : commit.restoredFromCommit !== null
+                                        ? `Full snapshot (from v${String(commit.restoredFromCommit)})`
+                                        : "Full snapshot"}
+                                  </span>
+                                  <span className="text-xs text-[#115e59]">
+                                    {String(commit.columns.length)} active{" "}
+                                    {commit.columns.length === 1
+                                      ? "column"
+                                      : "columns"}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  {isHead ? (
+                                    <Badge tone="orange">HEAD</Badge>
+                                  ) : (
+                                    <Button
+                                      type="button"
+                                      variant="secondary"
+                                      size="sm"
+                                      loading={
+                                        restoringCommitVersion ===
+                                        commit.commitVersion
+                                      }
+                                      disabled={
+                                        restoringCommitVersion !== null &&
+                                        restoringCommitVersion !==
+                                          commit.commitVersion
+                                      }
+                                      leftIcon={<RotateCcw size={13} />}
+                                      onClick={() => {
+                                        void handleRestoreCommit(
+                                          commit.commitVersion,
+                                        );
+                                      }}
+                                    >
+                                      Restore v{String(commit.commitVersion)}
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ))}
+                  </CardContent>
+                </Card>
+              </section>
+            )}
           </>
         )
       )}
@@ -802,6 +1032,7 @@ function StatisticsWorkspaceContent() {
         datasetId={selectedDatasetId}
         column={cleaningColumn}
         activeSidecar={activeCleaningSidecar}
+        columnVersions={cleaningColumnVersions}
         onClose={() => {
           setCleaningColumnName(null);
         }}

@@ -12,6 +12,10 @@ import {
   AlertBanner,
   Badge,
   Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
   DiffPreviewTable,
   Drawer,
   FormField,
@@ -20,12 +24,19 @@ import {
   Skeleton,
   type SelectOption,
 } from "@databuddy/ui";
-import { RotateCcw, Sparkles } from "lucide-react";
-import { useEffect, useState, type SyntheticEvent } from "react";
+import { Eye, History, RotateCcw, Sparkles } from "lucide-react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type SyntheticEvent,
+} from "react";
 import {
   applyCleaning,
   getCleaningPreview,
   isApiClientError,
+  restoreColumnVersion,
   revertCleaning,
 } from "@/lib/api-client";
 
@@ -34,6 +45,7 @@ export interface CleaningDrawerProps {
   readonly datasetId: string;
   readonly column: SchemaField | null;
   readonly activeSidecar: CleaningSidecarSummary | null;
+  readonly columnVersions?: readonly CleaningSidecarSummary[];
   readonly onClose: () => void;
   readonly onCleaningChanged: (message: string) => void;
 }
@@ -84,11 +96,37 @@ function isCastTargetType(value: string): value is CastTargetType {
   );
 }
 
+function formatTransformLabel(transform: CleaningTransformKind): string {
+  switch (transform) {
+    case "trim_whitespace":
+      return "Trim whitespace";
+    case "to_lowercase":
+      return "Convert to lowercase";
+    case "to_uppercase":
+      return "Convert to uppercase";
+    case "fill_null_constant":
+      return "Fill nulls with constant";
+    case "fill_null_mean":
+      return "Fill nulls with mean";
+    case "fill_null_median":
+      return "Fill nulls with median";
+    case "drop_null_rows":
+      return "Drop null rows";
+    case "cast_type":
+      return "Cast column type";
+    case "flag_duplicates":
+      return "Flag duplicates";
+    case "remove_duplicates":
+      return "Remove duplicates";
+  }
+}
+
 export function CleaningDrawer({
   open,
   datasetId,
   column,
   activeSidecar,
+  columnVersions = [],
   onClose,
   onCleaningChanged,
 }: CleaningDrawerProps) {
@@ -97,16 +135,37 @@ export function CleaningDrawer({
   const [fillValue, setFillValue] = useState<string>("");
   const [castTarget, setCastTarget] = useState<CastTargetType>("utf8");
   const [preview, setPreview] = useState<CleaningPreviewResponse | null>(null);
+  const [previewingVersion, setPreviewingVersion] = useState<number | null>(
+    null,
+  );
   const [loadingPreview, setLoadingPreview] = useState<boolean>(false);
   const [applying, setApplying] = useState<boolean>(false);
   const [reverting, setReverting] = useState<boolean>(false);
+  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   const columnName = column?.name ?? "";
   const hasActiveCleaning =
     column?.hasActiveCleaning === true || activeSidecar !== null;
+  const isBusy = applying || reverting || restoringVersion !== null;
+
+  function abortActivePreview(): void {
+    if (previewAbortRef.current !== null) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+    }
+  }
+
+  const sortedVersions = useMemo<readonly CleaningSidecarSummary[]>(() => {
+    return [...columnVersions].sort(
+      (a, b) => (b.columnVersion ?? 0) - (a.columnVersion ?? 0),
+    );
+  }, [columnVersions]);
 
   useEffect(() => {
+    abortActivePreview();
+
     if (!open || column === null) {
       return;
     }
@@ -114,6 +173,7 @@ export function CleaningDrawer({
     setError(null);
     setFillValue("");
     setCastTarget("utf8");
+    setRestoringVersion(null);
     setTransform(
       activeSidecar !== null
         ? activeSidecar.transform
@@ -124,12 +184,15 @@ export function CleaningDrawer({
 
     if (!column.hasActiveCleaning && activeSidecar === null) {
       setPreview(null);
+      setPreviewingVersion(null);
       setLoadingPreview(false);
       return;
     }
 
     const controller = new AbortController();
+    previewAbortRef.current = controller;
     setLoadingPreview(true);
+    setPreviewingVersion(activeSidecar?.columnVersion ?? null);
 
     async function loadExistingPreview(): Promise<void> {
       try {
@@ -153,6 +216,9 @@ export function CleaningDrawer({
             : "Unable to load cleaning diff preview.",
         );
       } finally {
+        if (previewAbortRef.current === controller) {
+          previewAbortRef.current = null;
+        }
         if (!controller.signal.aborted) {
           setLoadingPreview(false);
         }
@@ -163,6 +229,9 @@ export function CleaningDrawer({
 
     return () => {
       controller.abort();
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
     };
   }, [activeSidecar, column, columnName, datasetId, open]);
 
@@ -174,6 +243,8 @@ export function CleaningDrawer({
       return;
     }
 
+    abortActivePreview();
+    setLoadingPreview(false);
     setError(null);
 
     if (transform === "fill_null_constant" && fillValue.trim().length === 0) {
@@ -206,6 +277,7 @@ export function CleaningDrawer({
     try {
       const response = await applyCleaning(payload);
       setPreview(response.preview);
+      setPreviewingVersion(response.sidecar.columnVersion ?? null);
       onCleaningChanged(
         `Applied ${transform} to "${column.name}" (${String(response.preview.changedRowCount)} rows changed). Original data remains untouched.`,
       );
@@ -225,6 +297,8 @@ export function CleaningDrawer({
       return;
     }
 
+    abortActivePreview();
+    setLoadingPreview(false);
     setError(null);
     setReverting(true);
     try {
@@ -233,6 +307,7 @@ export function CleaningDrawer({
         columnName: column.name,
       });
       setPreview(null);
+      setPreviewingVersion(null);
       onCleaningChanged(`Reverted "${column.name}" to raw immutable values.`);
     } catch (err: unknown) {
       setError(
@@ -242,6 +317,80 @@ export function CleaningDrawer({
       );
     } finally {
       setReverting(false);
+    }
+  }
+
+  async function handlePreviewVersion(version: number): Promise<void> {
+    if (column === null) {
+      return;
+    }
+
+    abortActivePreview();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    setError(null);
+    setLoadingPreview(true);
+    try {
+      const result = await getCleaningPreview(
+        datasetId,
+        column.name,
+        50,
+        controller.signal,
+        version,
+      );
+      if (!controller.signal.aborted) {
+        setPreview(result);
+        setPreviewingVersion(version);
+      }
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      setError(
+        isApiClientError(err)
+          ? err.message
+          : `Unable to load diff preview for v${String(version)}.`,
+      );
+    } finally {
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setLoadingPreview(false);
+      }
+    }
+  }
+
+  async function handleRestoreVersion(
+    targetColumnVersion: number,
+  ): Promise<void> {
+    if (column === null) {
+      return;
+    }
+
+    abortActivePreview();
+    setLoadingPreview(false);
+    setError(null);
+    setRestoringVersion(targetColumnVersion);
+    try {
+      await restoreColumnVersion({
+        datasetId,
+        columnName: column.name,
+        targetColumnVersion,
+      });
+      setPreviewingVersion(targetColumnVersion);
+      onCleaningChanged(
+        `Restored "${column.name}" to version v${String(targetColumnVersion)}.`,
+      );
+    } catch (err: unknown) {
+      setError(
+        isApiClientError(err)
+          ? err.message
+          : `Unable to restore "${column.name}" to v${String(targetColumnVersion)}.`,
+      );
+    } finally {
+      setRestoringVersion(null);
     }
   }
 
@@ -259,7 +408,7 @@ export function CleaningDrawer({
               variant="danger"
               size="sm"
               loading={reverting}
-              disabled={applying}
+              disabled={applying || restoringVersion !== null}
               leftIcon={<RotateCcw size={14} />}
               onClick={() => {
                 void handleRevert();
@@ -272,7 +421,7 @@ export function CleaningDrawer({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={applying || reverting}
+            disabled={isBusy}
             onClick={onClose}
           >
             Close
@@ -319,7 +468,7 @@ export function CleaningDrawer({
                 id="cleaning-transform-select"
                 value={transform}
                 options={TRANSFORM_OPTIONS}
-                disabled={applying || reverting}
+                disabled={isBusy}
                 onChange={(event) => {
                   const next = event.target.value;
                   if (isTransformKind(next)) {
@@ -340,7 +489,7 @@ export function CleaningDrawer({
                   id="cleaning-fill-value"
                   placeholder="e.g. Unknown or 0"
                   value={fillValue}
-                  disabled={applying || reverting}
+                  disabled={isBusy}
                   onChange={(event) => {
                     setFillValue(event.target.value);
                   }}
@@ -358,7 +507,7 @@ export function CleaningDrawer({
                   id="cleaning-cast-target"
                   value={castTarget}
                   options={CAST_TARGET_OPTIONS}
-                  disabled={applying || reverting}
+                  disabled={isBusy}
                   onChange={(event) => {
                     const next = event.target.value;
                     if (isCastTargetType(next)) {
@@ -375,13 +524,96 @@ export function CleaningDrawer({
                 variant="primary"
                 size="md"
                 loading={applying}
-                disabled={reverting}
+                disabled={reverting || restoringVersion !== null}
                 leftIcon={<Sparkles size={15} />}
               >
                 Apply Non-Destructive Cleaning
               </Button>
             </div>
           </form>
+
+          {sortedVersions.length > 0 && (
+            <Card aria-label="Column Version History">
+              <CardHeader className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <History
+                    size={15}
+                    className="text-[#134e4a]"
+                    aria-hidden="true"
+                  />
+                  <CardTitle as="h3">Column Version History</CardTitle>
+                </div>
+                <Badge tone="teal">
+                  {String(sortedVersions.length)}{" "}
+                  {sortedVersions.length === 1 ? "version" : "versions"}
+                </Badge>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-2">
+                {sortedVersions.map((sidecar) => {
+                  const versionNumber = sidecar.columnVersion ?? 1;
+                  const parentVersion = sidecar.parentColumnVersion ?? 0;
+                  return (
+                    <div
+                      key={sidecar.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#0f766e] bg-[#fbf7ee] px-3 py-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-[#134e4a]">
+                          v{String(versionNumber)}
+                        </span>
+                        <span className="text-xs font-medium text-[#134e4a]">
+                          {formatTransformLabel(sidecar.transform)}
+                        </span>
+                        <span className="text-xs text-[#115e59]">
+                          from v{String(parentVersion)}
+                        </span>
+                        {sidecar.isRowFilter === true && (
+                          <Badge tone="gold">Row filter</Badge>
+                        )}
+                        {sidecar.active && <Badge tone="orange">Active</Badge>}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isBusy || loadingPreview}
+                          leftIcon={<Eye size={13} />}
+                          aria-label={`Preview v${String(versionNumber)}`}
+                          onClick={() => {
+                            void handlePreviewVersion(versionNumber);
+                          }}
+                        >
+                          Preview
+                        </Button>
+                        {!sidecar.active && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            loading={restoringVersion === versionNumber}
+                            disabled={
+                              applying ||
+                              reverting ||
+                              (restoringVersion !== null &&
+                                restoringVersion !== versionNumber)
+                            }
+                            leftIcon={<RotateCcw size={13} />}
+                            onClick={() => {
+                              void handleRestoreVersion(versionNumber);
+                            }}
+                          >
+                            Restore v{String(versionNumber)}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </CardContent>
+            </Card>
+          )}
 
           {loadingPreview ? (
             <div className="flex flex-col gap-2">
@@ -390,11 +622,20 @@ export function CleaningDrawer({
             </div>
           ) : (
             preview !== null && (
-              <DiffPreviewTable
-                columnName={preview.columnName}
-                rows={preview.rows}
-                changedRowCount={preview.changedRowCount}
-              />
+              <div className="flex flex-col gap-2">
+                {previewingVersion !== null && (
+                  <div className="flex items-center gap-2">
+                    <Badge tone="teal">
+                      Previewing v{String(previewingVersion)}
+                    </Badge>
+                  </div>
+                )}
+                <DiffPreviewTable
+                  columnName={preview.columnName}
+                  rows={preview.rows}
+                  changedRowCount={preview.changedRowCount}
+                />
+              </div>
             )
           )}
         </div>

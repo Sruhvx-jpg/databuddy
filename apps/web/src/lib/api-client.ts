@@ -18,6 +18,8 @@ import {
   type CreditBalance,
   type CreditLedgerEntry,
   type DataConnectionSummary,
+  type DatasetCommitRecord,
+  type DatasetHistoryResponse,
   type DatasetProfile,
   type DatasetSummary,
   type DeleteChatSessionResponse,
@@ -26,6 +28,10 @@ import {
   type ListChatSessionsResponse,
   type LoginRequest,
   type OutlierSummary,
+  type RestoreColumnRequest,
+  type RestoreColumnResponse,
+  type RestoreCommitRequest,
+  type RestoreCommitResponse,
   type RevertCleaningRequest,
   type SignupRequest,
   type UpdateChatSessionRequest,
@@ -70,6 +76,7 @@ export interface DuplicateSummary {
 export interface ApplyCleaningResponse {
   readonly sidecar: CleaningSidecarSummary;
   readonly preview: CleaningPreviewResponse;
+  readonly commit?: DatasetCommitRecord;
 }
 
 export interface ListSidecarsResponse {
@@ -80,6 +87,7 @@ export interface RevertCleaningResponse {
   readonly reverted: boolean;
   readonly datasetId: string;
   readonly columnName: string;
+  readonly commit?: DatasetCommitRecord;
 }
 
 export class ApiClientError extends Error {
@@ -552,14 +560,32 @@ export function listSidecars(
   );
 }
 
+export function getDatasetHistory(
+  datasetId: string,
+  signal?: AbortSignal,
+): Promise<DatasetHistoryResponse> {
+  return requestJson<DatasetHistoryResponse>(
+    `${API_V1_BASE}/cleaning/${encodeSegment(datasetId)}/history`,
+    {
+      method: "GET",
+      signal,
+    },
+  );
+}
+
 export function getCleaningPreview(
   datasetId: string,
   columnName: string,
-  limit?: number,
+  limit = 50,
   signal?: AbortSignal,
+  version?: number,
 ): Promise<CleaningPreviewResponse> {
-  const query =
-    limit !== undefined ? `?limit=${encodeSegment(String(limit))}` : "";
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (version !== undefined) {
+    params.set("version", String(version));
+  }
+  const query = `?${params.toString()}`;
   return requestJson<CleaningPreviewResponse>(
     `${API_V1_BASE}/cleaning/${encodeSegment(datasetId)}/preview/${encodeSegment(columnName)}${query}`,
     {
@@ -578,6 +604,34 @@ export function revertCleaning(
     body: JSON.stringify(payload),
     signal,
   });
+}
+
+export function restoreColumnVersion(
+  payload: RestoreColumnRequest,
+  signal?: AbortSignal,
+): Promise<RestoreColumnResponse> {
+  return requestJson<RestoreColumnResponse>(
+    `${API_V1_BASE}/cleaning/restore-column`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+}
+
+export function restoreDatasetCommit(
+  payload: RestoreCommitRequest,
+  signal?: AbortSignal,
+): Promise<RestoreCommitResponse> {
+  return requestJson<RestoreCommitResponse>(
+    `${API_V1_BASE}/cleaning/restore-commit`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
 }
 
 // --- Chat Sessions ---
@@ -685,8 +739,11 @@ export const apiClient = {
   getDuplicates,
   applyCleaning,
   listSidecars,
+  getDatasetHistory,
   getCleaningPreview,
   revertCleaning,
+  restoreColumnVersion,
+  restoreDatasetCommit,
   listSessions,
   createSession,
   getSession,
