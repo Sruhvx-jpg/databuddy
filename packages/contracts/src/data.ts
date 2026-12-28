@@ -12,6 +12,7 @@ export interface DatasetSummary {
   readonly sha256Checksum: string;
   readonly sizeBytes: number;
   readonly hasRowId: boolean;
+  readonly headCommitVersion?: number;
   readonly activeSidecarCount: number;
   readonly createdAt: string;
 }

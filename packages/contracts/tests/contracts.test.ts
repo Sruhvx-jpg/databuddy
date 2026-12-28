@@ -11,9 +11,19 @@ import {
   type ChatSessionDetail,
   type ChatSessionSummary,
   type ChatToolCallRecord,
+  type CleaningSidecarSummary,
   type CreateChatSessionRequest,
+  type DatasetCommitAction,
+  type DatasetCommitColumnEntry,
+  type DatasetCommitRecord,
+  type DatasetHistoryResponse,
+  type DatasetSummary,
   type DeleteChatSessionResponse,
   type ListChatSessionsResponse,
+  type RestoreColumnRequest,
+  type RestoreColumnResponse,
+  type RestoreCommitRequest,
+  type RestoreCommitResponse,
   type UpdateChatSessionRequest,
 } from "../src/index.js";
 
@@ -131,5 +141,126 @@ describe("@databuddy/contracts", () => {
     expect(updateReq.title).toBe("Renamed chat");
     expect(appendReq.autoTitle).toBe(true);
     expect(appendRes.message.creditsUsed).toBe(2);
+  });
+
+  it("models camelCase dataset commit log and column versioning DTOs", () => {
+    const actions: readonly DatasetCommitAction[] = [
+      "APPLY_CLEAN",
+      "RESTORE_COLUMN",
+      "RESTORE_COMMIT",
+      "REVERT_COLUMN",
+    ];
+
+    const dataset: DatasetSummary = {
+      id: "ds-1",
+      userId: "usr-1",
+      name: "orders.csv",
+      sourceType: "upload_csv",
+      storageKey: "users/usr-1/datasets/ds-1/base.parquet",
+      sha256Checksum: "abc123",
+      sizeBytes: 2048,
+      hasRowId: true,
+      headCommitVersion: 2,
+      activeSidecarCount: 1,
+      createdAt: "2026-12-28T06:00:00Z",
+    };
+
+    const sidecar: CleaningSidecarSummary = {
+      id: "sc-2",
+      datasetId: dataset.id,
+      columnName: "city",
+      transform: "to_lowercase",
+      storageKey: "users/usr-1/datasets/ds-1/sidecars/sc-2.parquet",
+      active: true,
+      columnVersion: 2,
+      parentColumnVersion: 1,
+      paramsJson: "{}",
+      isRowFilter: false,
+      createdCommitVersion: 2,
+      createdAt: "2026-12-28T06:02:00Z",
+    };
+
+    const colEntry: DatasetCommitColumnEntry = {
+      columnName: "city",
+      sidecarId: sidecar.id,
+      columnVersion: 2,
+      isRowFilter: false,
+      appliedAtCommit: 2,
+    };
+
+    const commit: DatasetCommitRecord = {
+      id: "cm-2",
+      datasetId: dataset.id,
+      commitVersion: 2,
+      parentCommitVersion: 1,
+      action: "APPLY_CLEAN",
+      targetColumn: "city",
+      sidecarId: sidecar.id,
+      restoredFromCommit: null,
+      restoredFromColumnVersion: null,
+      summaryJson: '{"changedRowCount":3}',
+      createdAt: "2026-12-28T06:02:00Z",
+      columns: [colEntry],
+    };
+
+    const history: DatasetHistoryResponse = {
+      datasetId: dataset.id,
+      headCommitVersion: 2,
+      commits: [commit],
+      sidecars: [sidecar],
+    };
+
+    const restoreColReq: RestoreColumnRequest = {
+      datasetId: dataset.id,
+      columnName: "city",
+      targetColumnVersion: 1,
+    };
+
+    const restoreColRes: RestoreColumnResponse = {
+      restored: true,
+      datasetId: dataset.id,
+      columnName: "city",
+      targetColumnVersion: 1,
+      commit: {
+        ...commit,
+        id: "cm-3",
+        commitVersion: 3,
+        parentCommitVersion: 2,
+        action: "RESTORE_COLUMN",
+        restoredFromColumnVersion: 1,
+      },
+    };
+
+    const restoreCommitReq: RestoreCommitRequest = {
+      datasetId: dataset.id,
+      targetCommitVersion: 0,
+    };
+
+    const restoreCommitRes: RestoreCommitResponse = {
+      restored: true,
+      datasetId: dataset.id,
+      targetCommitVersion: 0,
+      commit: {
+        ...commit,
+        id: "cm-4",
+        commitVersion: 4,
+        parentCommitVersion: 3,
+        action: "RESTORE_COMMIT",
+        targetColumn: null,
+        sidecarId: null,
+        restoredFromCommit: 0,
+        columns: [],
+      },
+    };
+
+    expect(actions).toHaveLength(4);
+    expect(dataset.headCommitVersion).toBe(2);
+    expect(history.headCommitVersion).toBe(2);
+    expect(history.commits[0]?.columns[0]?.columnVersion).toBe(2);
+    expect(restoreColReq.targetColumnVersion).toBe(1);
+    expect(restoreColRes.commit.action).toBe("RESTORE_COLUMN");
+    expect(restoreCommitReq.targetCommitVersion).toBe(0);
+    expect(restoreCommitRes.commit.action).toBe("RESTORE_COMMIT");
+    expect(restoreCommitRes.commit.columns).toHaveLength(0);
   });
 });

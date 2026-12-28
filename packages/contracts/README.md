@@ -5,7 +5,7 @@
 ## Modules
 
 - `auth`: Exports `SignupRequest`, `LoginRequest`, `AuthUser`, and `AuthSessionResponse`.
-- `cleaning`: Exports `CleanColumnRequest`, `CleaningPreviewResponse`, `RevertCleaningRequest`, and `CleaningTransformKind`.
+- `cleaning`: Exports `CleanColumnRequest`, `CleaningSidecarSummary`, `CleaningPreviewResponse`, `RevertCleaningRequest`, `CleaningTransformKind`, `DatasetCommitAction`, `DatasetCommitColumnEntry`, `DatasetCommitRecord`, `DatasetHistoryResponse`, `RestoreColumnRequest`, `RestoreColumnResponse`, `RestoreCommitRequest`, and `RestoreCommitResponse`.
 - `credits`: Exports `STARTER_AI_CREDITS`, `calculateCreditsUsed`, and credit ledger types (`CreditBalance`, `CreditReserveRequest`, `CreditSettleRequest`, `CreditRefundRequest`).
 - `data`: Exports `DatasetSummary`, `ConnectS3Request`, `ConnectSqlRequest`, `DataConnectionSummary`, and `ExportDatasetResponse`.
 - `http`: Exports `ERROR_STATUS_MAP`, `ApiEnvelope`, `HealthStatus`, `REQUEST_ID_HEADER`, and `INTERNAL_SERVICE_SECRET_HEADER`.
