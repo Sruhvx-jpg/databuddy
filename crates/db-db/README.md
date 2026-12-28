@@ -16,6 +16,7 @@ None (all capabilities are compiled by default).
 - **User creation and lookup**: Creates users atomically with a `starter_grant` ledger row. It finds accounts by case-insensitive email, case-insensitive username, or identifier.
 - **Idempotent credit ledger**: Implements `CreditRepository` with `BEGIN IMMEDIATE` transactions so `reserve`, `settle`, and `refund` operations never double-apply or drop balances below zero.
 - **Tenant-scoped resource records**: Manages `data_connections`, `datasets`, and `cleaning_sidecars` with ownership filters (`WHERE user_id = ?`) on every query and mutation.
+- **Dataset commit log and column versioning**: Appends immutable `dataset_commits` and `dataset_commit_columns` snapshots inside `BEGIN IMMEDIATE` transactions, maintains `datasets.head_commit_version`, and supports single-column restore or full-commit time travel while blocking unsafe partial row-filter restores.
 - **Chat persistence**: Stores `chat_sessions` and `chat_messages` with dataset ownership checks, updated timestamps, and automatic message cascade on session delete.
 - **Tamper-evident audit chain**: Appends SHA-256 hash-chained `audit_logs` records from a 64-zero genesis hash and verifies full chain integrity via `verify_audit_chain`.
 
@@ -111,33 +112,40 @@ async fn control_plane_example() -> Result<(), DbError> {
 | Connections | `create_connection`, `get_connection`, `list_connections`, `delete_connection`                                                                             |
 | Datasets    | `create_dataset`, `get_dataset`, `list_datasets`, `delete_dataset`                                                                                         |
 | Sidecars    | `create_sidecar`, `list_sidecars`, `list_active_sidecars`, `set_sidecar_active`, `delete_sidecar`                                                          |
+| Versioning  | `commit_clean_column`, `restore_column_version`, `restore_dataset_commit`, `get_dataset_history`, `get_sidecar_by_column_version`                          |
 | Chat        | `create_chat_session`, `list_chat_sessions`, `get_chat_session`, `update_chat_session`, `delete_chat_session`, `list_chat_messages`, `append_chat_message` |
 | Audit       | `append_audit_log`, `list_audit_logs_for_user`, `verify_audit_chain`                                                                                       |
 
 ### Record Types and Enums
 
-| Symbol                                         | Purpose                                                                                                                         |
-| :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------ |
-| `UserRecord`                                   | Public user record (`id`, `email`, `username`, `credits_balance`, `created_at`) without password hash                           |
-| `CreditLedgerRecord`                           | Immutable credit transaction row with `delta`, `balance_after`, and token counts                                                |
-| `CreditEntryType`                              | `StarterGrant`, `Reserve`, `Settle`, `Refund` (`as_str`, `from_db_str`)                                                         |
-| `DataConnectionRecord` / `NewDataConnection`   | Encrypted external connection metadata (`encrypted_nonce`, `encrypted_credentials`)                                             |
-| `DatasetRecord` / `NewDataset`                 | Dataset metadata (`storage_key`, `sha256_checksum`, `size_bytes`, `has_row_id`)                                                 |
-| `CleaningSidecarRecord` / `NewCleaningSidecar` | Column overlay metadata (`column_name`, `transform`, `storage_key`, `active`)                                                   |
-| `ChatSessionRecord`                            | Session metadata (`id`, `user_id`, `dataset_id`, `dataset_name`, `title`, `message_count`, `created_at`, `updated_at`)          |
-| `ChatMessageRecord`                            | Persisted message (`id`, `session_id`, `user_id`, `role`, `content`, `tool_calls_json`, `credits_used`, `created_at`)           |
-| `AuditLogRecord`                               | Hash-chained audit row (`seq`, `prev_hash`, `entry_hash`, `action`, `metadata_json`)                                            |
-| `AuditAction`                                  | `AuthSignup`, `AuthLogin`, `DataConnect`, `DataUpload`, `DataDelete`, `CleanApply`, `DataExport`, `McpToolCall`, `CreditSettle` |
+| Symbol                                         | Purpose                                                                                                                                                                                    |
+| :--------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UserRecord`                                   | Public user record (`id`, `email`, `username`, `credits_balance`, `created_at`) without password hash                                                                                      |
+| `CreditLedgerRecord`                           | Immutable credit transaction row with `delta`, `balance_after`, and token counts                                                                                                           |
+| `CreditEntryType`                              | `StarterGrant`, `Reserve`, `Settle`, `Refund` (`as_str`, `from_db_str`)                                                                                                                    |
+| `DataConnectionRecord` / `NewDataConnection`   | Encrypted external connection metadata (`encrypted_nonce`, `encrypted_credentials`)                                                                                                        |
+| `DatasetRecord` / `NewDataset`                 | Dataset metadata (`storage_key`, `sha256_checksum`, `size_bytes`, `has_row_id`, `head_commit_version`)                                                                                     |
+| `CleaningSidecarRecord` / `NewCleaningSidecar` | Column overlay metadata (`column_name`, `transform`, `storage_key`, `active`, `column_version`, `parent_column_version`, `params_json`, `is_row_filter`, `created_commit_version`)         |
+| `CommitCleanColumnInput`                       | Atomic commit input for creating a versioned sidecar and advancing `head_commit_version`                                                                                                   |
+| `DatasetCommitAction`                          | `ApplyClean`, `RestoreColumn`, `RestoreCommit`, `RevertColumn` (`as_str`, `from_db_str`)                                                                                                   |
+| `DatasetCommitColumnEntry`                     | Per-column manifest snapshot row (`column_name`, `sidecar_id`, `column_version`, `is_row_filter`, `applied_at_commit`)                                                                     |
+| `DatasetCommitRecord`                          | Append-only commit log row (`commit_version`, `parent_commit_version`, `action`, `columns`)                                                                                                |
+| `DatasetHistoryRecord`                         | Point-in-time dataset history (`head_commit_version`, commits `DESC`, sidecars `column_name ASC, column_version ASC`)                                                                      |
+| `ChatSessionRecord`                            | Session metadata (`id`, `user_id`, `dataset_id`, `dataset_name`, `title`, `message_count`, `created_at`, `updated_at`)                                                                     |
+| `ChatMessageRecord`                            | Persisted message (`id`, `session_id`, `user_id`, `role`, `content`, `tool_calls_json`, `credits_used`, `created_at`)                                                                      |
+| `AuditLogRecord`                               | Hash-chained audit row (`seq`, `prev_hash`, `entry_hash`, `action`, `metadata_json`)                                                                                                       |
+| `AuditAction`                                  | `AuthSignup`, `AuthLogin`, `DataConnect`, `DataUpload`, `DataDelete`, `CleanApply`, `CleanRevert`, `CleanRestoreColumn`, `CleanRestoreCommit`, `DataExport`, `McpToolCall`, `CreditSettle` |
 
 ### Error Reference (`DbError`)
 
-| Variant                        | Trigger Condition                                                                 |
-| :----------------------------- | :-------------------------------------------------------------------------------- |
-| `DbError::NotFound`            | Record is absent or belongs to a different `user_id`.                             |
-| `DbError::EmailConflict`       | Case-insensitive email violates unique constraint on `users`.                     |
-| `DbError::UsernameConflict`    | Case-insensitive username violates unique constraint on `users`.                  |
-| `DbError::InsufficientCredits` | `credits_balance < amount` in `reserve`.                                          |
-| `DbError::Internal(String)`    | SQLx error, invalid input invariant, or malformed stored identifier or timestamp. |
+| Variant                         | Trigger Condition                                                                                        |
+| :------------------------------ | :------------------------------------------------------------------------------------------------------- |
+| `DbError::NotFound`             | Record is absent or belongs to a different `user_id`.                                                    |
+| `DbError::EmailConflict`        | Case-insensitive email violates unique constraint on `users`.                                            |
+| `DbError::UsernameConflict`     | Case-insensitive username violates unique constraint on `users`.                                         |
+| `DbError::InsufficientCredits`  | `credits_balance < amount` in `reserve`.                                                                 |
+| `DbError::InvalidState(String)` | Negative or invalid version target, or partial restore of a row-filtering column with dependent columns. |
+| `DbError::Internal(String)`     | SQLx error, invalid input invariant, or malformed stored identifier or timestamp.                        |
 
 ## Security and Safety Guarantees
 

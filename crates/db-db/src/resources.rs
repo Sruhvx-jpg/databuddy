@@ -56,6 +56,11 @@ pub struct CleaningSidecarRecord {
     pub active: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    pub column_version: i64,
+    pub parent_column_version: i64,
+    pub params_json: String,
+    pub is_row_filter: bool,
+    pub created_commit_version: i64,
 }
 
 /// Parameters for inserting a cleaning sidecar overlay.
@@ -227,6 +232,7 @@ impl Database {
             sha256_checksum: input.sha256_checksum,
             size_bytes: input.size_bytes,
             has_row_id: input.has_row_id,
+            head_commit_version: 0,
             created_at: now,
         })
     }
@@ -238,7 +244,7 @@ impl Database {
         dataset_id: Uuid,
     ) -> Result<DatasetRecord, DbError> {
         let row = sqlx::query(
-            "SELECT id, user_id, name, source_type, storage_key, sha256_checksum, size_bytes, has_row_id, created_at
+            "SELECT id, user_id, name, source_type, storage_key, sha256_checksum, size_bytes, has_row_id, head_commit_version, created_at
              FROM datasets
              WHERE id = ?1 AND user_id = ?2",
         )
@@ -257,7 +263,7 @@ impl Database {
     /// Lists all datasets belonging to `user_id`.
     pub async fn list_datasets(&self, user_id: Uuid) -> Result<Vec<DatasetRecord>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, user_id, name, source_type, storage_key, sha256_checksum, size_bytes, has_row_id, created_at
+            "SELECT id, user_id, name, source_type, storage_key, sha256_checksum, size_bytes, has_row_id, head_commit_version, created_at
              FROM datasets
              WHERE user_id = ?1
              ORDER BY created_at DESC",
@@ -314,9 +320,45 @@ impl Database {
             return Err(DbError::NotFound);
         }
 
+        let max_col_ver: i64 = sqlx::query(
+            "SELECT COALESCE(MAX(column_version), 0) AS max_ver
+             FROM cleaning_sidecars
+             WHERE dataset_id = ?1 AND column_name = ?2",
+        )
+        .bind(input.dataset_id.to_string())
+        .bind(&input.column_name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .try_get("max_ver")
+        .map_err(map_sqlx_error)?;
+
+        let parent_col_ver: i64 = sqlx::query(
+            "SELECT COALESCE(MAX(column_version), 0) AS active_ver
+             FROM cleaning_sidecars
+             WHERE dataset_id = ?1 AND column_name = ?2 AND active = 1",
+        )
+        .bind(input.dataset_id.to_string())
+        .bind(&input.column_name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .try_get("active_ver")
+        .map_err(map_sqlx_error)?;
+
+        let next_col_ver = max_col_ver + 1;
+        let is_row_filter = matches!(
+            input.transform.as_str(),
+            "drop_null_rows" | "remove_duplicates"
+        );
+        let params_json = "{}".to_owned();
+
         sqlx::query(
-            "INSERT INTO cleaning_sidecars (id, dataset_id, user_id, column_name, transform, storage_key, active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO cleaning_sidecars (
+                 id, dataset_id, user_id, column_name, transform, storage_key, active, created_at,
+                 column_version, parent_column_version, params_json, is_row_filter, created_commit_version
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, 0)",
         )
         .bind(input.id.to_string())
         .bind(input.dataset_id.to_string())
@@ -325,6 +367,10 @@ impl Database {
         .bind(&input.transform)
         .bind(&input.storage_key)
         .bind(&now_str)
+        .bind(next_col_ver)
+        .bind(parent_col_ver)
+        .bind(&params_json)
+        .bind(i64::from(is_row_filter))
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -340,6 +386,11 @@ impl Database {
             storage_key: input.storage_key,
             active: true,
             created_at: now,
+            column_version: next_col_ver,
+            parent_column_version: parent_col_ver,
+            params_json,
+            is_row_filter,
+            created_commit_version: 0,
         })
     }
 
@@ -352,10 +403,11 @@ impl Database {
         let _ = self.get_dataset(user_id, dataset_id).await?;
 
         let rows = sqlx::query(
-            "SELECT id, dataset_id, user_id, column_name, transform, storage_key, active, created_at
+            "SELECT id, dataset_id, user_id, column_name, transform, storage_key, active, created_at,
+                    column_version, parent_column_version, params_json, is_row_filter, created_commit_version
              FROM cleaning_sidecars
              WHERE dataset_id = ?1 AND user_id = ?2
-             ORDER BY created_at ASC",
+             ORDER BY created_commit_version ASC, created_at ASC",
         )
         .bind(dataset_id.to_string())
         .bind(user_id.to_string())
@@ -367,24 +419,72 @@ impl Database {
     }
 
     /// Lists only active sidecars for a dataset owned by `user_id`.
+    ///
+    /// When `datasets.head_commit_version > 0`, reads directly from the HEAD snapshot in
+    /// `dataset_commit_columns` ordered by `applied_at_commit ASC, column_name ASC` inside a
+    /// single consistent transaction. Falls back to `cleaning_sidecars WHERE active = 1`
+    /// only when `head_commit_version == 0`.
     pub async fn list_active_sidecars(
         &self,
         user_id: Uuid,
         dataset_id: Uuid,
     ) -> Result<Vec<CleaningSidecarRecord>, DbError> {
-        let _ = self.get_dataset(user_id, dataset_id).await?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
 
-        let rows = sqlx::query(
-            "SELECT id, dataset_id, user_id, column_name, transform, storage_key, active, created_at
-             FROM cleaning_sidecars
-             WHERE dataset_id = ?1 AND user_id = ?2 AND active = 1
-             ORDER BY created_at ASC",
+        let head_row = sqlx::query(
+            "SELECT head_commit_version
+             FROM datasets
+             WHERE id = ?1 AND user_id = ?2",
         )
         .bind(dataset_id.to_string())
         .bind(user_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+
+        let Some(head_row) = head_row else {
+            return Err(DbError::NotFound);
+        };
+        let head_commit_version: i64 = head_row
+            .try_get("head_commit_version")
+            .map_err(map_sqlx_error)?;
+
+        let rows = if head_commit_version > 0 {
+            sqlx::query(
+                "SELECT s.id, s.dataset_id, s.user_id, s.column_name, s.transform, s.storage_key,
+                        s.active, s.created_at, s.column_version, s.parent_column_version,
+                        s.params_json, s.is_row_filter, s.created_commit_version
+                 FROM dataset_commit_columns AS dcc
+                 JOIN cleaning_sidecars AS s
+                   ON s.id = dcc.sidecar_id
+                  AND s.dataset_id = dcc.dataset_id
+                 WHERE dcc.dataset_id = ?1
+                   AND dcc.commit_version = ?2
+                   AND s.user_id = ?3
+                 ORDER BY dcc.applied_at_commit ASC, dcc.column_name ASC",
+            )
+            .bind(dataset_id.to_string())
+            .bind(head_commit_version)
+            .bind(user_id.to_string())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+        } else {
+            sqlx::query(
+                "SELECT id, dataset_id, user_id, column_name, transform, storage_key, active, created_at,
+                        column_version, parent_column_version, params_json, is_row_filter, created_commit_version
+                 FROM cleaning_sidecars
+                 WHERE dataset_id = ?1 AND user_id = ?2 AND active = 1
+                 ORDER BY created_commit_version ASC, created_at ASC",
+            )
+            .bind(dataset_id.to_string())
+            .bind(user_id.to_string())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+        };
+
+        tx.commit().await.map_err(map_sqlx_error)?;
 
         rows.iter().map(sidecar_from_row).collect()
     }
@@ -412,18 +512,74 @@ impl Database {
         Ok(())
     }
 
-    /// Deletes a sidecar if owned by `user_id` (`DbError::NotFound` otherwise).
+    /// Deletes an uncommitted sidecar if owned by `user_id` (`DbError::NotFound` otherwise).
+    ///
+    /// Rejects deleting any sidecar referenced by `dataset_commits` or `dataset_commit_columns`
+    /// (or created as part of a commit) with `DbError::InvalidState` to preserve commit immutability.
     pub async fn delete_sidecar(&self, user_id: Uuid, sidecar_id: Uuid) -> Result<(), DbError> {
+        let sidecar_id_str = sidecar_id.to_string();
+        let user_id_str = user_id.to_string();
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlx_error)?;
+
+        let row = sqlx::query(
+            "SELECT created_commit_version
+             FROM cleaning_sidecars
+             WHERE id = ?1 AND user_id = ?2",
+        )
+        .bind(&sidecar_id_str)
+        .bind(&user_id_str)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let Some(row) = row else {
+            return Err(DbError::NotFound);
+        };
+
+        let created_commit_version: i64 = row
+            .try_get("created_commit_version")
+            .map_err(map_sqlx_error)?;
+
+        let referenced_in_commit =
+            sqlx::query("SELECT 1 FROM dataset_commits WHERE sidecar_id = ?1 LIMIT 1")
+                .bind(&sidecar_id_str)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .is_some();
+
+        let referenced_in_manifest =
+            sqlx::query("SELECT 1 FROM dataset_commit_columns WHERE sidecar_id = ?1 LIMIT 1")
+                .bind(&sidecar_id_str)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .is_some();
+
+        if created_commit_version > 0 || referenced_in_commit || referenced_in_manifest {
+            return Err(DbError::InvalidState(
+                "Cannot delete a committed historical sidecar referenced by the dataset commit log."
+                    .to_owned(),
+            ));
+        }
+
         let res = sqlx::query("DELETE FROM cleaning_sidecars WHERE id = ?1 AND user_id = ?2")
-            .bind(sidecar_id.to_string())
-            .bind(user_id.to_string())
-            .execute(&self.pool)
+            .bind(&sidecar_id_str)
+            .bind(&user_id_str)
+            .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
 
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound);
         }
+
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
 }
@@ -459,6 +615,7 @@ fn dataset_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DatasetRecord, DbEr
     let sha256_checksum: String = row.try_get("sha256_checksum").map_err(map_sqlx_error)?;
     let size_bytes: i64 = row.try_get("size_bytes").map_err(map_sqlx_error)?;
     let has_row_id_int: i64 = row.try_get("has_row_id").map_err(map_sqlx_error)?;
+    let head_commit_version: i64 = row.try_get("head_commit_version").map_err(map_sqlx_error)?;
     let created_at_str: String = row.try_get("created_at").map_err(map_sqlx_error)?;
 
     Ok(DatasetRecord {
@@ -470,11 +627,14 @@ fn dataset_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DatasetRecord, DbEr
         sha256_checksum,
         size_bytes,
         has_row_id: has_row_id_int != 0,
+        head_commit_version,
         created_at: parse_timestamp(&created_at_str)?,
     })
 }
 
-fn sidecar_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<CleaningSidecarRecord, DbError> {
+pub(crate) fn sidecar_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<CleaningSidecarRecord, DbError> {
     let id_str: String = row.try_get("id").map_err(map_sqlx_error)?;
     let dataset_id_str: String = row.try_get("dataset_id").map_err(map_sqlx_error)?;
     let user_id_str: String = row.try_get("user_id").map_err(map_sqlx_error)?;
@@ -483,6 +643,15 @@ fn sidecar_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<CleaningSidecarReco
     let storage_key: String = row.try_get("storage_key").map_err(map_sqlx_error)?;
     let active_int: i64 = row.try_get("active").map_err(map_sqlx_error)?;
     let created_at_str: String = row.try_get("created_at").map_err(map_sqlx_error)?;
+    let column_version: i64 = row.try_get("column_version").map_err(map_sqlx_error)?;
+    let parent_column_version: i64 = row
+        .try_get("parent_column_version")
+        .map_err(map_sqlx_error)?;
+    let params_json: String = row.try_get("params_json").map_err(map_sqlx_error)?;
+    let is_row_filter_int: i64 = row.try_get("is_row_filter").map_err(map_sqlx_error)?;
+    let created_commit_version: i64 = row
+        .try_get("created_commit_version")
+        .map_err(map_sqlx_error)?;
 
     Ok(CleaningSidecarRecord {
         id: parse_uuid(&id_str)?,
@@ -493,5 +662,10 @@ fn sidecar_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<CleaningSidecarReco
         storage_key,
         active: active_int != 0,
         created_at: parse_timestamp(&created_at_str)?,
+        column_version,
+        parent_column_version,
+        params_json,
+        is_row_filter: is_row_filter_int != 0,
+        created_commit_version,
     })
 }
