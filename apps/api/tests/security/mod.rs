@@ -6,7 +6,7 @@ use actix_web::test as actix_test;
 use api::create_app_factory;
 use api::middleware::RateLimitConfig;
 use api::state::{AUTH_COOKIE_NAME, INTERNAL_SERVICE_SECRET_HEADER};
-use db_db::CreditRepository;
+use db_db::{AuditAction, CreditRepository};
 use db_storage::base_parquet_key;
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -1423,6 +1423,599 @@ async fn cross_tenant_idor_and_origin_protection_on_chat_sessions() -> TestResul
         verify_b_json["data"]["messages"].as_array().map(Vec::len),
         Some(1)
     );
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn versioning_endpoints_enforce_tenant_idor_csrf_origin_and_audit_chain() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // 1. Register User A (attacker) and User B (dataset owner)
+    let signup_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "ver.idor.a@gmail.com",
+                "username": "ver_idor_a",
+                "password": "VerIdorPasswordA1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_a.status(), StatusCode::CREATED);
+    let (cookie_a, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_a)?)?;
+
+    let signup_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "ver.idor.b@gmail.com",
+                "username": "ver_idor_b",
+                "password": "VerIdorPasswordB1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_b.status(), StatusCode::CREATED);
+    let (cookie_b, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_b)?)?;
+    let signup_b_body: Value = actix_test::read_body_json(signup_b).await;
+    let user_b_id = Uuid::parse_str(
+        signup_b_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user B id")?,
+    )?;
+
+    // User B uploads dataset & commits v1 + v2 on `name`
+    let boundary = "----VerSecBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        Some("Secret Versioned"),
+        "secret_ver.csv",
+        b"name,score\n  Alice ,10\n  Bob ,20\n",
+    );
+    let upload_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_b.status(), StatusCode::CREATED);
+    let upload_b_json: Value = actix_test::read_body_json(upload_b).await;
+    let ds_b_id = upload_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+
+    let clean_b_v1 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clean_b_v1.status(), StatusCode::CREATED);
+
+    let clean_b_v2 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "transform": "to_uppercase"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clean_b_v2.status(), StatusCode::CREATED);
+
+    // 2. Cross-tenant IDOR: User A MUST receive 404 on every versioning endpoint (including invalid targets)
+    let idor_history = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{ds_b_id}/history"))
+            .insert_header((header::COOKIE, cookie_a.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(idor_history.status(), StatusCode::NOT_FOUND);
+
+    for query in ["version=1", "version=0", "version=-1"] {
+        let idor_preview = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/v1/cleaning/{ds_b_id}/preview/name?{query}"))
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(idor_preview.status(), StatusCode::NOT_FOUND);
+    }
+
+    for target_col_ver in [1, 0, -1] {
+        let idor_restore_col = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/restore-column")
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "columnName": "name",
+                    "targetColumnVersion": target_col_ver
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(idor_restore_col.status(), StatusCode::NOT_FOUND);
+    }
+
+    for target_commit_ver in [1, 0, -1] {
+        let idor_restore_commit = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/restore-commit")
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "targetCommitVersion": target_commit_ver
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(idor_restore_commit.status(), StatusCode::NOT_FOUND);
+    }
+
+    // 3. CSRF Origin guard: forged Origin MUST return 403 FORBIDDEN on restore-column, restore-commit, and revert
+    let csrf_restore_col = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, "https://evil.example"))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "targetColumnVersion": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(csrf_restore_col.status(), StatusCode::FORBIDDEN);
+
+    let csrf_restore_commit = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, "https://evil.example"))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "targetCommitVersion": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(csrf_restore_commit.status(), StatusCode::FORBIDDEN);
+
+    let csrf_revert = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/revert")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, "https://evil.example"))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(csrf_revert.status(), StatusCode::FORBIDDEN);
+
+    // 4. Legitimate owner mutations append all 4 cleaning AuditAction variants with intact SHA-256 chain
+    let ok_restore_col = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "targetColumnVersion": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ok_restore_col.status(), StatusCode::OK);
+
+    let ok_revert = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/revert")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ok_revert.status(), StatusCode::OK);
+
+    let ok_restore_commit = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "targetCommitVersion": 2
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ok_restore_commit.status(), StatusCode::OK);
+
+    let audits = env.db.list_audit_logs_for_user(user_b_id, 50).await?;
+    assert!(audits.iter().any(|e| e.action == AuditAction::CleanApply));
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == AuditAction::CleanRestoreColumn)
+    );
+    assert!(audits.iter().any(|e| e.action == AuditAction::CleanRevert));
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == AuditAction::CleanRestoreCommit)
+    );
+    assert!(env.db.verify_audit_chain().await?);
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn breaker_cross_tenant_existence_oracle_and_invalid_payloads_on_versioning_routes()
+-> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // Register User A (attacker) and User B (dataset owner)
+    let signup_a = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "brk.oracle.a@gmail.com",
+                "username": "brk_oracle_a",
+                "password": "BrkOraclePasswordA1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_a.status(), StatusCode::CREATED);
+    let (cookie_a, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_a)?)?;
+
+    let signup_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "brk.oracle.b@gmail.com",
+                "username": "brk_oracle_b",
+                "password": "BrkOraclePasswordB1"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_b.status(), StatusCode::CREATED);
+    let (cookie_b, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_b)?)?;
+
+    let boundary = "----BrkOracleBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        Some("Oracle Dataset"),
+        "oracle.csv",
+        b"name,score\n  Alice ,10\n  Bob ,20\n",
+    );
+    let upload_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_b.status(), StatusCode::CREATED);
+    let upload_b_json: Value = actix_test::read_body_json(upload_b).await;
+    let ds_b_id = upload_b_json["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+
+    // User B cleans `name` once (commit 1); `score` remains uncleaned!
+    let clean_b = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(clean_b.status(), StatusCode::CREATED);
+
+    // 1. Cross-tenant existence oracle checks: User A MUST ALWAYS receive 404 even with bad cols/versions
+    for (col, ver) in [
+        ("", -1),
+        ("fake", -1),
+        ("fake", 0),
+        ("__row_id", 0),
+        ("name'; DROP TABLE datasets; --", 1),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/restore-column")
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "columnName": col,
+                    "targetColumnVersion": ver
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "restore-column oracle leak for col=`{col}` ver={ver}"
+        );
+    }
+
+    for col in ["", "fake", "__row_id", "name"] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/revert")
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "columnName": col
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "revert oracle leak for col=`{col}`"
+        );
+    }
+
+    for ver in [-1, 0, 999] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/restore-commit")
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "targetCommitVersion": ver
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "restore-commit oracle leak for ver={ver}"
+        );
+    }
+
+    for (col, q) in [
+        ("fake", "version=0"),
+        ("fake", "version=-1"),
+        ("__row_id", "version=1"),
+        ("name", "version=999"),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/v1/cleaning/{ds_b_id}/preview/{col}?{q}"))
+                .insert_header((header::COOKIE, cookie_a.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "preview oracle leak for col=`{col}` q=`{q}`"
+        );
+    }
+
+    // 2. Owner invalid / phantom payload checks
+    for bad_col in [
+        "__row_id",
+        "does_not_exist",
+        "col'; DROP TABLE datasets; --",
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::post()
+                .uri("/api/v1/cleaning/restore-column")
+                .insert_header((header::COOKIE, cookie_b.as_str()))
+                .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+                .set_json(json!({
+                    "datasetId": ds_b_id,
+                    "columnName": bad_col,
+                    "targetColumnVersion": 0
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "restore-column must reject invalid/hidden/SQLi column `{bad_col}`"
+        );
+    }
+
+    let neg_col_ver = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "targetColumnVersion": -1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(neg_col_ver.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let oob_col_ver = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "name",
+                "targetColumnVersion": 999
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(oob_col_ver.status(), StatusCode::NOT_FOUND);
+
+    let neg_commit_ver = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "targetCommitVersion": -1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(neg_commit_ver.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let oob_commit_ver = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "targetCommitVersion": 999
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(oob_commit_ver.status(), StatusCode::NOT_FOUND);
+
+    for (col, q, expected) in [
+        ("name", "version=0", StatusCode::BAD_REQUEST),
+        ("name", "version=-1", StatusCode::BAD_REQUEST),
+        ("name", "version=999", StatusCode::NOT_FOUND),
+        ("__row_id", "version=1", StatusCode::NOT_FOUND),
+    ] {
+        let resp = actix_test::call_service(
+            &app,
+            actix_test::TestRequest::get()
+                .uri(&format!("/api/v1/cleaning/{ds_b_id}/preview/{col}?{q}"))
+                .insert_header((header::COOKIE, cookie_b.as_str()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            expected,
+            "preview status mismatch for col=`{col}` q=`{q}`"
+        );
+    }
+
+    // 3. Phantom revert via restore-column(score, 0) on an UNCLEANED column MUST return 422 (matching POST /revert)!
+    let phantom_restore_zero = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .insert_header((header::ORIGIN, TEST_ALLOWED_ORIGIN))
+            .set_json(json!({
+                "datasetId": ds_b_id,
+                "columnName": "score",
+                "targetColumnVersion": 0
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        phantom_restore_zero.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "POST /restore-column with targetColumnVersion=0 on uncleaned column `score` MUST return 422 instead of appending a phantom REVERT_COLUMN commit"
+    );
+
+    // HEAD commit version MUST still be 1 (no phantom commits created!)
+    let hist_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{ds_b_id}/history"))
+            .insert_header((header::COOKIE, cookie_b.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist_json: Value = actix_test::read_body_json(hist_resp).await;
+    assert_eq!(hist_json["data"]["headCommitVersion"], json!(1));
+    assert!(env.db.verify_audit_chain().await?);
 
     Ok(())
 }

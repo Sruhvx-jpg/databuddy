@@ -44,6 +44,7 @@ pub struct DatasetSummaryDto {
     pub sha256_checksum: String,
     pub size_bytes: i64,
     pub has_row_id: bool,
+    pub head_commit_version: i64,
     pub active_sidecar_count: usize,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -60,6 +61,7 @@ impl DatasetSummaryDto {
             sha256_checksum: record.sha256_checksum,
             size_bytes: record.size_bytes,
             has_row_id: record.has_row_id,
+            head_commit_version: record.head_commit_version,
             active_sidecar_count,
             created_at: record.created_at,
         }

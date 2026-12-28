@@ -1748,3 +1748,674 @@ async fn chat_sessions_crud_messages_autotitle_dataset_linking_and_cascade() -> 
 
     Ok(())
 }
+
+#[actix_web::test]
+async fn dataset_commit_log_versioning_preview_restore_and_export_lifecycle() -> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    // 1. Register user and upload CSV dataset
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "ver.lifecycle@gmail.com",
+                "username": "ver_lifecycle",
+                "password": "VersionLifecycle123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+
+    let boundary = "----VersionLifecycleBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        Some("Versioned Sales"),
+        "versioned_sales.csv",
+        b"city,score\n  NYC ,10\n  LA ,\n  CHICAGO ,30\n",
+    );
+    let upload_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            ))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let upload_json: Value = actix_test::read_body_json(upload_resp).await;
+    let dataset_id = upload_json["data"]["id"]
+        .as_str()
+        .ok_or("missing dataset id")?
+        .to_owned();
+    assert_eq!(upload_json["data"]["headCommitVersion"], json!(0));
+
+    // 2. Commit v1: trim_whitespace on `city`
+    let v1_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "city",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v1_resp.status(), StatusCode::CREATED);
+    let v1_json: Value = actix_test::read_body_json(v1_resp).await;
+    assert_eq!(v1_json["data"]["sidecar"]["columnVersion"], json!(1));
+    assert_eq!(v1_json["data"]["sidecar"]["parentColumnVersion"], json!(0));
+    assert_eq!(v1_json["data"]["commit"]["commitVersion"], json!(1));
+    assert_eq!(v1_json["data"]["commit"]["action"], json!("APPLY_CLEAN"));
+
+    // 3. Commit v2: to_lowercase on `city`
+    let v2_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "city",
+                "transform": "to_lowercase"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v2_resp.status(), StatusCode::CREATED);
+    let v2_json: Value = actix_test::read_body_json(v2_resp).await;
+    assert_eq!(v2_json["data"]["sidecar"]["columnVersion"], json!(2));
+    assert_eq!(v2_json["data"]["sidecar"]["parentColumnVersion"], json!(1));
+    assert_eq!(v2_json["data"]["commit"]["commitVersion"], json!(2));
+
+    // 4. Commit v3: fill_null_constant on `score`
+    let v3_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "score",
+                "transform": "fill_null_constant",
+                "fillValue": "20"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(v3_resp.status(), StatusCode::CREATED);
+    let v3_json: Value = actix_test::read_body_json(v3_resp).await;
+    assert_eq!(v3_json["data"]["sidecar"]["columnVersion"], json!(1));
+    assert_eq!(
+        v3_json["data"]["sidecar"]["paramsJson"],
+        json!(r#"{"fillValue":"20"}"#)
+    );
+    assert_eq!(v3_json["data"]["commit"]["commitVersion"], json!(3));
+
+    // 5. GET /api/v1/cleaning/{id}/history returns headCommitVersion=3, 3 commits DESC, 3 sidecars
+    let hist_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{dataset_id}/history"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist_json: Value = actix_test::read_body_json(hist_resp).await;
+    assert_eq!(hist_json["data"]["headCommitVersion"], json!(3));
+    let commits = hist_json["data"]["commits"]
+        .as_array()
+        .ok_or("missing commits")?;
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[0]["commitVersion"], json!(3));
+    assert_eq!(commits[2]["commitVersion"], json!(1));
+    let sidecars = hist_json["data"]["sidecars"]
+        .as_array()
+        .ok_or("missing sidecars")?;
+    assert_eq!(sidecars.len(), 3);
+
+    // 6. GET /preview/city?version=1 vs ?version=2 (plus invalid version=0 -> 400, version=99 -> 404)
+    let prev_v1_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/cleaning/{dataset_id}/preview/city?version=1"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prev_v1_resp.status(), StatusCode::OK);
+    let prev_v1_json: Value = actix_test::read_body_json(prev_v1_resp).await;
+    assert_eq!(
+        prev_v1_json["data"]["rows"][0]["cleanedValue"],
+        json!("NYC")
+    );
+
+    let prev_v2_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/cleaning/{dataset_id}/preview/city?version=2"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prev_v2_resp.status(), StatusCode::OK);
+    let prev_v2_json: Value = actix_test::read_body_json(prev_v2_resp).await;
+    assert_eq!(
+        prev_v2_json["data"]["rows"][0]["cleanedValue"],
+        json!("nyc")
+    );
+
+    let prev_bad = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/cleaning/{dataset_id}/preview/city?version=0"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prev_bad.status(), StatusCode::BAD_REQUEST);
+
+    let prev_missing = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!(
+                "/api/v1/cleaning/{dataset_id}/preview/city?version=99"
+            ))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(prev_missing.status(), StatusCode::NOT_FOUND);
+
+    // 7. POST /api/v1/cleaning/restore-column (city -> v1, commit 4) -> stats show v1 ("NYC") + score still filled
+    let rest_col_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "columnName": "city",
+                "targetColumnVersion": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest_col_resp.status(), StatusCode::OK);
+    let rest_col_json: Value = actix_test::read_body_json(rest_col_resp).await;
+    assert_eq!(rest_col_json["data"]["restored"], json!(true));
+    assert_eq!(rest_col_json["data"]["commit"]["commitVersion"], json!(4));
+    assert_eq!(
+        rest_col_json["data"]["commit"]["action"],
+        json!("RESTORE_COLUMN")
+    );
+
+    let stats_city_c4 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_city_c4_json: Value = actix_test::read_body_json(stats_city_c4).await;
+    let top_values_c4 = stats_city_c4_json["data"]["topValues"]
+        .as_array()
+        .ok_or("missing topValues")?;
+    assert!(top_values_c4.iter().any(|v| v["value"] == json!("NYC")));
+
+    let stats_score_c4 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/score"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_score_c4_json: Value = actix_test::read_body_json(stats_score_c4).await;
+    assert_eq!(stats_score_c4_json["data"]["nullCount"], json!(0));
+
+    // 8. POST /api/v1/cleaning/restore-commit (0, commit 5) -> raw values restored across all columns
+    let rest_c0_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "targetCommitVersion": 0
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest_c0_resp.status(), StatusCode::OK);
+    let rest_c0_json: Value = actix_test::read_body_json(rest_c0_resp).await;
+    assert_eq!(rest_c0_json["data"]["commit"]["commitVersion"], json!(5));
+    assert_eq!(
+        rest_c0_json["data"]["commit"]["action"],
+        json!("RESTORE_COMMIT")
+    );
+    assert_eq!(
+        rest_c0_json["data"]["commit"]["columns"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let stats_score_c5 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{dataset_id}/columns/score"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_score_c5_json: Value = actix_test::read_body_json(stats_score_c5).await;
+    assert_eq!(stats_score_c5_json["data"]["nullCount"], json!(1));
+
+    // 9. POST /api/v1/cleaning/restore-commit (3, commit 6) -> time-travel forward back to v3 (city v2 + score v1)
+    let rest_c3_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": dataset_id,
+                "targetCommitVersion": 3
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest_c3_resp.status(), StatusCode::OK);
+    let rest_c3_json: Value = actix_test::read_body_json(rest_c3_resp).await;
+    assert_eq!(rest_c3_json["data"]["commit"]["commitVersion"], json!(6));
+    assert_eq!(
+        rest_c3_json["data"]["commit"]["columns"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // 10. Export merged Parquet and verify v3 active overlays (`nyc` + filled `score_clean`)
+    let export_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{dataset_id}/export"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(export_resp.status(), StatusCode::CREATED);
+    let export_json: Value = actix_test::read_body_json(export_resp).await;
+    let export_key = export_json["data"]["exportKey"]
+        .as_str()
+        .ok_or("missing exportKey")?;
+    let export_id = export_key
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_suffix(".parquet"))
+        .ok_or("malformed exportKey")?;
+
+    let dl_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/{dataset_id}/export/{export_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let exported_bytes = actix_test::read_body(dl_resp).await;
+    let (_schema, batches) = db_storage::read_parquet_batches(&exported_bytes)?;
+    let rendered = format!("{batches:?}");
+    assert!(rendered.contains("nyc"));
+    assert!(rendered.contains("chicago"));
+
+    // Verify dataset metadata reports headCommitVersion == 6
+    let ds_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/datasets/{dataset_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(ds_resp.status(), StatusCode::OK);
+    let ds_json: Value = actix_test::read_body_json(ds_resp).await;
+    assert_eq!(ds_json["data"]["headCommitVersion"], json!(6));
+
+    Ok(())
+}
+
+#[actix_web::test]
+async fn breaker_concurrent_http_apply_cleaning_and_time_travel_stats_export_immutability()
+-> TestResult {
+    let env = TestEnv::create().await?;
+    let app = actix_test::init_service(create_app_factory(env.state.clone())).await;
+
+    let signup_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/auth/signup")
+            .set_json(json!({
+                "email": "brk.int@gmail.com",
+                "username": "brk_int",
+                "password": "BrkIntPassword123"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(signup_resp.status(), StatusCode::CREATED);
+    let (cookie_pair, _) = parse_cookie_pair_and_value(&extract_set_cookie_header(&signup_resp)?)?;
+    let signup_body: Value = actix_test::read_body_json(signup_resp).await;
+    let user_id = Uuid::parse_str(
+        signup_body["data"]["user"]["id"]
+            .as_str()
+            .ok_or("missing user id")?,
+    )?;
+
+    // --- Part 1: 5 parallel HTTP POST /api/v1/cleaning/apply requests on the same dataset ---
+    let boundary_conc = "----BrkConcHttpBoundary";
+    let body_conc = build_multipart_upload(
+        boundary_conc,
+        Some("ConcurrentHttp"),
+        "conc_http.csv",
+        b"city,tag\n  NYC ,  alpha \n  LA ,  beta \n",
+    );
+    let up_conc = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary_conc}"),
+            ))
+            .set_payload(body_conc)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(up_conc.status(), StatusCode::CREATED);
+    let up_conc_json: Value = actix_test::read_body_json(up_conc).await;
+    let ds_conc_id = up_conc_json["data"]["id"]
+        .as_str()
+        .ok_or("missing ds_conc_id")?
+        .to_owned();
+
+    let futs = (0..5).map(|idx| {
+        let req = actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_conc_id,
+                "columnName": if idx % 2 == 0 { "city" } else { "tag" },
+                "transform": "trim_whitespace"
+            }))
+            .to_request();
+        actix_test::call_service(&app, req)
+    });
+
+    let responses = futures_util::future::join_all(futs).await;
+    let mut commit_versions = Vec::with_capacity(5);
+    for resp in responses {
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "concurrent HTTP apply_cleaning must never return 500 or fail"
+        );
+        let body: Value = actix_test::read_body_json(resp).await;
+        commit_versions.push(
+            body["data"]["commit"]["commitVersion"]
+                .as_i64()
+                .ok_or("missing commitVersion")?,
+        );
+    }
+    commit_versions.sort_unstable();
+    assert_eq!(commit_versions, vec![1, 2, 3, 4, 5]);
+
+    let hist_conc = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/cleaning/{ds_conc_id}/history"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(hist_conc.status(), StatusCode::OK);
+    let hist_conc_json: Value = actix_test::read_body_json(hist_conc).await;
+    assert_eq!(hist_conc_json["data"]["headCommitVersion"], json!(5));
+    assert_eq!(
+        hist_conc_json["data"]["commits"].as_array().map(Vec::len),
+        Some(5)
+    );
+
+    // --- Part 2: Time-travel stats + export consistency + base/v1/v2 SHA-256 immutability ---
+    let boundary_tt = "----BrkTimeTravelBoundary";
+    let body_tt = build_multipart_upload(
+        boundary_tt,
+        Some("TimeTravel"),
+        "time_travel.csv",
+        b"city,amount\n  BOSTON ,100\n  SEATTLE ,200\n",
+    );
+    let up_tt = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/data/upload")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .insert_header((
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary_tt}"),
+            ))
+            .set_payload(body_tt)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(up_tt.status(), StatusCode::CREATED);
+    let up_tt_json: Value = actix_test::read_body_json(up_tt).await;
+    let ds_tt_id = Uuid::parse_str(
+        up_tt_json["data"]["id"]
+            .as_str()
+            .ok_or("missing ds_tt_id")?,
+    )?;
+    let base_key = base_parquet_key(user_id, ds_tt_id);
+    let base_bytes_orig = env.state.storage.get_bytes(&base_key).await?;
+    let base_sha_orig = sha256_hex(&base_bytes_orig);
+
+    // v1: trim_whitespace -> "BOSTON", "SEATTLE"
+    let r_v1 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_tt_id,
+                "columnName": "city",
+                "transform": "trim_whitespace"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(r_v1.status(), StatusCode::CREATED);
+    let r_v1_json: Value = actix_test::read_body_json(r_v1).await;
+    let v1_key = r_v1_json["data"]["sidecar"]["storageKey"]
+        .as_str()
+        .ok_or("missing v1 key")?
+        .to_owned();
+    let v1_bytes_orig = env.state.storage.get_bytes(&v1_key).await?;
+    let v1_sha_orig = sha256_hex(&v1_bytes_orig);
+
+    // v2: to_lowercase -> "boston", "seattle"
+    let r_v2 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/apply")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_tt_id,
+                "columnName": "city",
+                "transform": "to_lowercase"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(r_v2.status(), StatusCode::CREATED);
+    let r_v2_json: Value = actix_test::read_body_json(r_v2).await;
+    let v2_key = r_v2_json["data"]["sidecar"]["storageKey"]
+        .as_str()
+        .ok_or("missing v2 key")?
+        .to_owned();
+    let v2_bytes_orig = env.state.storage.get_bytes(&v2_key).await?;
+    let v2_sha_orig = sha256_hex(&v2_bytes_orig);
+
+    // restore-column v1 -> stats must show "BOSTON"
+    let rc1 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-column")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_tt_id,
+                "columnName": "city",
+                "targetColumnVersion": 1
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rc1.status(), StatusCode::OK);
+    let stats_v1 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{ds_tt_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_v1_json: Value = actix_test::read_body_json(stats_v1).await;
+    assert!(
+        stats_v1_json["data"]["topValues"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v["value"] == json!("BOSTON")))
+    );
+
+    // restore-commit 0 -> stats must show raw "  BOSTON "
+    let rcm0 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_tt_id,
+                "targetCommitVersion": 0
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rcm0.status(), StatusCode::OK);
+    let stats_v0 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{ds_tt_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_v0_json: Value = actix_test::read_body_json(stats_v0).await;
+    assert!(
+        stats_v0_json["data"]["topValues"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v["value"] == json!("  BOSTON ")))
+    );
+
+    // restore-commit 2 -> stats & export must show "boston" and "seattle"
+    let rcm2 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri("/api/v1/cleaning/restore-commit")
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .set_json(json!({
+                "datasetId": ds_tt_id,
+                "targetCommitVersion": 2
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rcm2.status(), StatusCode::OK);
+    let stats_v2 = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/statistics/{ds_tt_id}/columns/city"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    let stats_v2_json: Value = actix_test::read_body_json(stats_v2).await;
+    assert!(
+        stats_v2_json["data"]["topValues"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v["value"] == json!("boston")))
+    );
+
+    let exp_resp = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::post()
+            .uri(&format!("/api/v1/data/{ds_tt_id}/export"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(exp_resp.status(), StatusCode::CREATED);
+    let exp_json: Value = actix_test::read_body_json(exp_resp).await;
+    let exp_id = exp_json["data"]["exportKey"]
+        .as_str()
+        .and_then(|k| k.rsplit('/').next())
+        .and_then(|f| f.strip_suffix(".parquet"))
+        .ok_or("malformed exportKey")?;
+    let dl = actix_test::call_service(
+        &app,
+        actix_test::TestRequest::get()
+            .uri(&format!("/api/v1/data/{ds_tt_id}/export/{exp_id}"))
+            .insert_header((header::COOKIE, cookie_pair.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dl.status(), StatusCode::OK);
+    let exp_bytes = actix_test::read_body(dl).await;
+    let (_schema, batches) = db_storage::read_parquet_batches(&exp_bytes)?;
+    let rendered = format!("{batches:?}");
+    assert!(rendered.contains("boston") && rendered.contains("seattle"));
+
+    // Verify base + v1 + v2 Parquet bytes & SHA-256 are strictly unchanged!
+    assert_eq!(
+        sha256_hex(&env.state.storage.get_bytes(&base_key).await?),
+        base_sha_orig
+    );
+    assert_eq!(
+        sha256_hex(&env.state.storage.get_bytes(&v1_key).await?),
+        v1_sha_orig
+    );
+    assert_eq!(
+        sha256_hex(&env.state.storage.get_bytes(&v2_key).await?),
+        v2_sha_orig
+    );
+    assert!(env.db.verify_audit_chain().await?);
+
+    Ok(())
+}
