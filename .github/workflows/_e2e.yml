@@ -13,6 +13,10 @@ jobs:
     env:
       AGENT_MODE: mock
       CARGO_BUILD_JOBS: "2"
+      E2E_STORAGE_BACKEND: s3
+      E2E_S3_ENDPOINT: http://127.0.0.1:9000
+      E2E_S3_REGION: us-east-1
+      E2E_S3_BUCKET: databuddy-dev
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,9 +68,27 @@ jobs:
         if: steps.check-e2e.outputs.present == 'true'
         run: pnpm --filter @databuddy/e2e exec playwright install --with-deps chromium
 
-      - name: Run Playwright E2E suite (AGENT_MODE=mock)
+      - name: Start Docker MinIO service and initialize bucket
+        if: steps.check-e2e.outputs.present == 'true'
+        run: |
+          docker compose -f docker-compose.dev.yml up -d minio minio-init
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live; then
+              echo "MinIO is healthy on 127.0.0.1:9000"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker compose -f docker-compose.dev.yml logs minio minio-init
+          exit 1
+
+      - name: Run Playwright E2E suite (AGENT_MODE=mock, STORAGE_BACKEND=s3)
         if: steps.check-e2e.outputs.present == 'true'
         run: pnpm e2e
+
+      - name: Stop Docker MinIO service
+        if: always() && steps.check-e2e.outputs.present == 'true'
+        run: docker compose -f docker-compose.dev.yml down -v
 
       - name: Upload Playwright report and traces on failure
         if: failure() && steps.check-e2e.outputs.present == 'true'
@@ -76,4 +98,6 @@ jobs:
           path: |
             playwright-report/
             test-results/
+            e2e/playwright-report/
+            e2e/test-results/
           if-no-files-found: ignore

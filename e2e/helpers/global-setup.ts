@@ -12,11 +12,19 @@ import {
   E2E_INTERNAL_SERVICE_SECRET,
   E2E_JWT_SECRET,
   E2E_MASTER_KEY_HEX,
+  E2E_MINIO_CONFIG,
+  E2E_S3_ACCESS_KEY_ID,
+  E2E_S3_BUCKET,
+  E2E_S3_ENDPOINT,
+  E2E_S3_REGION,
+  E2E_S3_SECRET_ACCESS_KEY,
   E2E_STARTER_AI_CREDITS,
+  E2E_STORAGE_BACKEND,
   E2E_WEB_PORT,
   E2E_WEB_URL,
   REPO_ROOT,
 } from "./env.js";
+import { deleteMinioPrefix, ensureMinioBucket } from "./minio.js";
 
 interface ManagedProcess {
   readonly name: string;
@@ -190,10 +198,37 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     for (const proc of [...managedProcesses].reverse()) {
       await stopProcess(proc);
     }
+    if (E2E_STORAGE_BACKEND === "s3") {
+      try {
+        await deleteMinioPrefix(E2E_MINIO_CONFIG, "users/");
+      } catch {
+        // Best-effort MinIO cleanup during teardown so prior errors are never masked.
+      }
+    }
     fs.rmSync(tempRoot, { recursive: true, force: true });
   };
 
   try {
+    if (E2E_STORAGE_BACKEND === "s3") {
+      await ensureMinioBucket(E2E_MINIO_CONFIG);
+      await deleteMinioPrefix(E2E_MINIO_CONFIG, "users/");
+    }
+
+    const storageEnv: NodeJS.ProcessEnv =
+      E2E_STORAGE_BACKEND === "s3"
+        ? {
+            STORAGE_BACKEND: "s3",
+            S3_ENDPOINT: E2E_S3_ENDPOINT,
+            S3_REGION: E2E_S3_REGION,
+            S3_BUCKET: E2E_S3_BUCKET,
+            S3_ACCESS_KEY_ID: E2E_S3_ACCESS_KEY_ID,
+            S3_SECRET_ACCESS_KEY: E2E_S3_SECRET_ACCESS_KEY,
+          }
+        : {
+            STORAGE_BACKEND: "local",
+            STORAGE_LOCAL_DIR: storageDir,
+          };
+
     const apiBin = resolveApiBinary();
     const apiProc = startProcess("databuddy-api", apiBin, [], REPO_ROOT, {
       ...baseEnv,
@@ -201,8 +236,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       API_HOST: "127.0.0.1",
       API_PORT: String(E2E_API_PORT),
       DATABASE_URL: databaseUrl,
-      STORAGE_BACKEND: "local",
-      STORAGE_LOCAL_DIR: storageDir,
+      ...storageEnv,
       COOKIE_SECURE: "false",
       ALLOW_PRIVATE_ENDPOINTS: "true",
       MASTER_ENCRYPTION_KEY_HEX: E2E_MASTER_KEY_HEX,

@@ -20,7 +20,8 @@
     "rust:fmt": "cargo fmt --all -- --check",
     "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
     "rust:test": "cargo test --workspace",
-    "e2e": "pnpm --filter @databuddy/e2e test:e2e"
+    "e2e": "pnpm --filter @databuddy/e2e test:e2e",
+    "e2e:minio": "E2E_STORAGE_BACKEND=s3 pnpm --filter @databuddy/e2e test:e2e"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.0",
