@@ -23,11 +23,7 @@ export default tseslint.config(
     languageOptions: {
       parserOptions: {
         projectService: {
-          allowDefaultProject: [
-            "packages/*/tests/*.ts",
-            "apps/*/tests/*.ts",
-            "e2e/specs/*.ts",
-          ],
+          allowDefaultProject: ["packages/*/tests/*.ts", "apps/*/tests/*.ts"],
           defaultProject: "tsconfig.base.json",
         },
         tsconfigRootDir: import.meta.dirname,

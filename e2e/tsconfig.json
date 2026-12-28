@@ -8,5 +8,5 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "include": ["playwright.config.ts", "helpers/**/*.ts"]
+  "include": ["playwright.config.ts", "helpers/**/*.ts", "specs/**/*.ts"]
 }
